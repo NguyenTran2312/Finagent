@@ -351,9 +351,16 @@ class TelemetryTest(unittest.TestCase):
                                     bm25_dir=Path(tmp) / "bm25", chroma_dir=Path(tmp) / "chroma",
                                     retriever_wrapper=counter)
                 retriever = agent._extractor_factory(None)._retriever
+        shared.rank.return_value = (RankedTable("c2", 1), RankedTable("c1", 0))
         retriever.rank("VJC", "consolidated", 2023, None)
         shared.rank.assert_called_once_with("VJC", "consolidated", 2023, None)
         self.assertEqual((retriever.mode, counter.calls), ("hybrid_rerank", 1))
+        self.assertEqual(counter.log, [{"ticker": "VJC", "scope": "consolidated", "report_year": 2023,
+                                        "leaf_id": None, "ranked": ["c1", "c2"]}])
+        shared.rank.side_effect = RuntimeError("down")
+        with self.assertRaises(RuntimeError):
+            retriever.rank("VJC", "consolidated", 2023, None)
+        self.assertEqual((counter.calls, counter.log[-1]["error"], counter.log[-1]["ranked"]), (2, "RuntimeError", None))
 
 
 class RunRecordTest(unittest.TestCase):
@@ -390,6 +397,7 @@ class RunRecordTest(unittest.TestCase):
         runner, built = self.runner(LOOKUP_PLAN, draft())
         self.assertEqual(built["config"], ADVANCED)
         self.assertIsInstance(built["wrapper"], RetrievalCounter)
+        built["wrapper"].log.append({"ranked": ["earlier-question"]})  # not this question's call
         rec = runner.run(7, Q_LOOKUP)
         json.dumps(rec, ensure_ascii=False)  # serializable
         self.assertEqual((rec["id"], rec["system"], rec["model"], rec["status"], rec["reason"],
@@ -398,7 +406,8 @@ class RunRecordTest(unittest.TestCase):
         self.assertEqual(rec["answer"], {"kind": "quantity", "value": {"value": "-1950254195864",
                                                                        "dimension": "money"},
                                          "unit": "ty", "display": "-1.950,25 tỷ đồng"})
-        self.assertEqual([s["chunk_id"] for s in rec["sources"]], ["VJC23C:table:1"])
+        self.assertEqual([(s["chunk_id"], bool(s["raw_text"])) for s in rec["sources"]], [("VJC23C:table:1", True)])
+        self.assertEqual(rec["retrieval"], [])
         self.assertEqual([(e["leaf_id"], e["outcome"], e["value"]) for e in rec["evidence"]],
                          [("interest_expense", "Found", "-1950254195864")])
         self.assertEqual(rec["calculation"], {"code": GOOD_CODE, "attempts": 1})

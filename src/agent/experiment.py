@@ -74,10 +74,13 @@ class StageCounter:
 
 
 class RetrievalCounter:
-    """``build_agent(retriever_wrapper=...)``: counts ``rank`` calls of every wrapped retriever."""
+    """``build_agent(retriever_wrapper=...)``: counts ``rank`` calls of every wrapped retriever and
+    logs each call's ranked chunk ids (``ranked`` is None and ``error`` the class name when the
+    call raised)."""
 
     def __init__(self):
         self.calls = 0
+        self.log: list[dict[str, object]] = []
 
     def __call__(self, inner: TableRetriever) -> TableRetriever:
         return _CountedRetriever(inner, self)
@@ -91,7 +94,16 @@ class _CountedRetriever:
 
     def rank(self, ticker, scope, report_year, leaf) -> tuple[RankedTable, ...]:
         self._counter.calls += 1  # failed calls count too
-        return self._inner.rank(ticker, scope, report_year, leaf)
+        entry: dict[str, object] = {"ticker": ticker, "scope": scope, "report_year": report_year,
+                                    "leaf_id": getattr(leaf, "id", None), "ranked": None}
+        self._counter.log.append(entry)
+        try:
+            ranked = self._inner.rank(ticker, scope, report_year, leaf)
+        except Exception as error:
+            entry["error"] = type(error).__name__
+            raise
+        entry["ranked"] = [item.chunk_id for item in sorted(ranked, key=lambda item: item.rank)]
+        return ranked
 
 
 class TokenUsage(BaseCallbackHandler):
@@ -185,8 +197,12 @@ def _answer_record(run: AgentRun) -> dict[str, object] | None:
 
 def run_record(run: AgentRun, *, question_id, question: str, system: str, config: AgentConfig,
                model: str, retrieval_calls: int | None, llm_calls_by_stage: Mapping[str, int] | None,
-               tokens: dict[str, object] | None) -> dict[str, object]:
-    """JSON-serializable record of one run. Nothing here is computed from ground truth."""
+               tokens: dict[str, object] | None,
+               retrieval: Sequence[Mapping[str, object]] = ()) -> dict[str, object]:
+    """JSON-serializable record of one run. Nothing here is computed from ground truth.
+
+    ``retrieval``: the run's retriever calls with their ranked chunk ids (RetrievalCounter.log).
+    """
     solves = [e.data for e in run.events if e.kind == "solve"]
     gathers = [e for e in run.events if e.kind == "gather"]
     return {
@@ -200,7 +216,9 @@ def run_record(run: AgentRun, *, question_id, question: str, system: str, config
         "text": run.text,
         "answer": _answer_record(run),
         "sources": [{"chunk_id": s.chunk_id, "doc_id": s.doc_id, "page": s.page,
-                     "row_label": s.row_label, "column_header": s.column_header} for s in run.sources],
+                     "row_label": s.row_label, "column_header": s.column_header,
+                     "raw_text": s.raw_text, "unit_text": s.unit_text} for s in run.sources],
+        "retrieval": [dict(call) for call in retrieval],
         "evidence": [{"leaf_id": l.leaf_id, "ticker": l.ticker, "year": l.year, "scope": l.scope,
                       "outcome": l.outcome, "reason": l.reason,
                       "value": None if l.value is None else str(l.value), "chunk_id": l.chunk_id,
@@ -304,6 +322,7 @@ class ExperimentRunner:
 
     def run(self, question_id, question: str, qa_history=()) -> dict[str, object]:
         stages_before, retrieval_before = Counter(self._stages.counts), self._retrieval.calls
+        log_before = len(self._retrieval.log)
         usage_before = self._usage.snapshot() if self._usage is not None else None
         started = time.perf_counter()
         run = failure = None
@@ -315,6 +334,7 @@ class ExperimentRunner:
         seconds = time.perf_counter() - started
         stages = dict(sorted((self._stages.counts - stages_before).items()))
         retrieval_calls = self._retrieval.calls - retrieval_before
+        retrieval = self._retrieval.log[log_before:]
         tokens = (None if self._usage is None
                   else token_record(usage_before, self._usage.snapshot(), self._pricing))
         if run is None:
@@ -322,10 +342,11 @@ class ExperimentRunner:
                                   config=self.config, model=self.model, error=failure, seconds=seconds)
             record["telemetry"].update(llm_calls=sum(stages.values()), llm_calls_by_stage=stages,
                                        retrieval_calls=retrieval_calls, tokens=tokens)
+            record["retrieval"] = [dict(call) for call in retrieval]
         else:
             record = run_record(run, question_id=question_id, question=question, system=self.system,
                                 config=self.config, model=self.model, retrieval_calls=retrieval_calls,
-                                llm_calls_by_stage=stages, tokens=tokens)
+                                llm_calls_by_stage=stages, tokens=tokens, retrieval=retrieval)
         record["manifest_id"] = self.manifest_id
         return record
 
