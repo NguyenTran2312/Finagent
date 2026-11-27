@@ -202,5 +202,65 @@ class MetricTreeTests(unittest.TestCase):
         self.assertTrue((DEFAULT_METRICS_DIR.parent / "settings.py").is_file())
 
 
+class OptionalKeysTest(unittest.TestCase):
+    def _build(self, **extra):
+        leaves = {"corporate": [leaf("a", **extra), leaf("b")], "bank": []}
+        return MetricTree.from_entries(leaves, [])
+
+    def test_description_is_parsed(self):
+        t = self._build(description="Mô tả")
+        self.assertEqual(t.leaf("a", "corporate").description, "Mô tả")
+        d = MetricTree.from_entries(base_leaves(), [derived("r", ["a / b"], description="Tỷ lệ")])
+        self.assertEqual(d.derived("r").description, "Tỷ lệ")
+
+    def test_empty_description_is_rejected(self):
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                with self.assertRaises(TreeError) as ctx:
+                    self._build(description=value)
+                self.assertEqual(ctx.exception.node_id, "a")
+                self.assertIn("description", str(ctx.exception))
+
+    def test_non_string_description_is_rejected(self):
+        with self.assertRaises(TreeError) as ctx:
+            self._build(description=5)
+        self.assertIn("description", str(ctx.exception))
+
+    def test_scope_aliases_are_parsed_in_order(self):
+        t = self._build(scope_aliases={
+            "consolidated": ["lnst hợp nhất", "lợi nhuận sau thuế hợp nhất"]})
+        self.assertEqual(
+            t.leaf("a", "corporate").scope_aliases,
+            (("consolidated", ("lnst hợp nhất", "lợi nhuận sau thuế hợp nhất")),))
+        d = MetricTree.from_entries(
+            base_leaves(), [derived("r", ["a / b"], scope_aliases={"separate": ["tỷ lệ riêng"]})])
+        self.assertEqual(d.derived("r").scope_aliases, (("separate", ("tỷ lệ riêng",)),))
+
+    def test_scope_alias_duplicating_another_nodes_alias_is_rejected(self):
+        leaves = {"corporate": [leaf("a", aliases=["Doanh Thu"]),
+                                leaf("b", scope_aliases={"consolidated": ["doanh thu"]})],
+                  "bank": []}
+        with self.assertRaises(TreeError) as ctx:
+            MetricTree.from_entries(leaves, [])
+        self.assertIn("duplicate alias", ctx.exception.reason)
+
+    def test_scope_aliases_bad_shape_is_rejected(self):
+        for value in (["x"], [], {}, {"consolidated": []}, {"consolidated": "x"},
+                      {"consolidated": [5]}, {"consolidated": [" "]}, {"": ["x"]}, {5: ["x"]}):
+            with self.subTest(value=value):
+                with self.assertRaises(TreeError) as ctx:
+                    self._build(scope_aliases=value)
+                self.assertIn("scope_aliases", str(ctx.exception))
+
+    def test_omitted_optional_keys_default(self):
+        t = MetricTree.from_entries(base_leaves(), [derived("r", ["a / b"])])
+        for node in (t.leaf("a", "corporate"), t.derived("r")):
+            self.assertIsNone(node.description)
+            self.assertEqual(node.scope_aliases, ())
+
+    def test_production_yaml_still_loads(self):
+        MetricTree.load()
+
+
 if __name__ == "__main__":
     unittest.main()
