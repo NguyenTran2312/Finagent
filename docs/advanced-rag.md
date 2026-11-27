@@ -103,6 +103,113 @@ runner = open_runner("advanced_rag", db=..., bm25_dir=..., chroma_dir=...)
 record = runner.run(question_id=1, question="...")
 ```
 
+## Evaluation against the gold set
+
+The gold set (`official_gold.jsonl`: 100 questions, 57 single-document and 43 multi-document) is
+not in the repository; pass its local path. The questions and ids match `questions.jsonl`.
+
+1. Run both systems on the gold questions. `run_experiment.py` keeps only `id` and `question`
+   from each gold line, so no gold field reaches either system.
+
+   ```powershell
+   python -X utf8 scripts/run_experiment.py --system advanced_rag --questions <gold.jsonl> --out outputs/advanced_rag.jsonl --temperature 0 --seed 1
+   ```
+   ```powershell
+   python -X utf8 scripts/run_experiment.py --system agentic_rag --questions <gold.jsonl> --out outputs/agentic_rag.jsonl --temperature 0 --seed 1
+   ```
+
+   Both commands also need `--db`, `--bm25-dir` and `--chroma-dir`, or the matching environment
+   variables. Give both systems the same sampling flags.
+
+2. Score them. This reads files only: no model, index or network. `--db` opens the corpus
+   read-only and enables the source and retrieval metrics.
+
+   ```powershell
+   python -X utf8 scripts/score_experiment.py --gold <gold.jsonl> --run outputs/advanced_rag.jsonl --run outputs/agentic_rag.jsonl --db D:/finance_project/data/databases/corpus.sqlite3 --out-dir outputs
+   ```
+
+   Pass several runs of the same system (`--run run1.jsonl --run run2.jsonl`) for the consistency
+   metrics; they are labelled `advanced_rag`, `advanced_rag#2`, … At most two systems are accepted.
+   A run that misses gold ids is refused unless `--allow-partial` is given (e.g. a pilot subset).
+
+### Answer verdicts
+
+The system's exact answer is converted to the gold `answer_unit` and compared with
+`gold_answer_numeric` by that question's own `comparison` rule (`math_isclose`,
+`absolute_tolerance` or `exact_decimal`), in exact decimal arithmetic. Each gold item's
+`program_output` passes its own rule, which checks the comparison code. A semantically right
+answer with a wrong number is wrong.
+
+| Verdict | Meaning |
+|---|---|
+| `correct` | the number matches under the gold rule |
+| `wrong_value` | the number does not match |
+| `unit_mismatch` | the answer cannot be expressed in the gold unit, e.g. money against a gold % |
+| `not_answered` | refused, clarify or error on an answerable question |
+| `abstained` | not answered on an unanswerable question (`"answerable": false`): correct |
+| `answered_unanswerable` | a number given for an unanswerable question |
+
+### Quality metrics
+
+| Metric | Definition |
+|---|---|
+| Answer accuracy | `correct` / answerable questions (strict gold rule) |
+| Numerical accuracy | answerable questions whose answer is within 1% (and 0.1%) relative error; a relaxed view, not a substitute for accuracy. Median relative error over answered questions |
+| Faithfulness | answered questions where every cited fact's `raw_text` occurs in the text of the chunk it cites (`--db`) |
+| Citation accuracy | answered questions that are faithful and cite only gold documents (`--db`); also citation page precision (cited chunks on a gold evidence page), gold-document hit and recall |
+| Recall@K (1, 3, 5, 10) | share of the gold `required_evidence_groups` with a page in the top K of some retrieval call of the question; 0 when no retrieval call was made (`--db`) |
+| Precision@K | relevant chunks / all top-K chunks over the question's retrieval calls (`--db`) |
+| Answer relevance | proxy: answered questions whose answer has the dimension of the gold unit |
+| Hallucination rate | answered questions that are not faithful, or answer an unanswerable question / answered (`--db`) |
+| Abstention accuracy | `abstained` / unanswerable questions; also the false-abstention rate on answerable ones |
+| Selective accuracy, wrong-answer rate | `correct` / answered answerable; wrong or unit-mismatched / answerable |
+
+Retrieval is scored at page level. Gold page ids `<doc>:extracted:<printed page>:<page index>`
+map to corpus pages `<doc>:page:<page index>` (checked: the printed label equals `page_number`
+for all 1158 gold pages). A retrieved chunk is relevant when its page is a gold evidence page.
+
+### Engineering metrics
+
+Latency P50/P95; tokens per query (mean, P50, P95, only from records with complete usage); cost
+per query and total cost (only when prices were given to the runner); LLM calls and retrieval
+calls (mean, P95); task completion rate (answered / all); refusal rate; execution failure rate
+(status `error`); consistency across repeated runs of one system (same verdict and value, and
+same correctness).
+
+### Question types
+
+Multi-label, derived from gold fields only:
+
+| Type | Rule |
+|---|---|
+| `single_hop` | reasoning type is only `direct_extraction`, at most one evidence group |
+| `multi_hop` | several evidence groups, or `multi_hop_conditional` |
+| `numerical_reasoning` | `simple_calculation` or `aggregation` |
+| `table_reasoning` | several operands or evidence groups, all table evidence, one document |
+| `cross_document` | several gold documents or `retrieval_scope = multi_document` |
+| `unanswerable` | `"answerable": false` |
+
+Questions matching none of these are counted as `other`. On `official_gold.jsonl` (100):
+single_hop 56, multi_hop 43, numerical_reasoning 43, cross_document 43, table_reasoning 1,
+unanswerable 0. In this gold set multi_hop and cross_document are the same 43 questions, and the
+table_reasoning and unanswerable rows are too small (or empty) to support conclusions.
+
+### Outputs
+
+The report (Markdown on stdout) has the quality and engineering tables per run, accuracy per
+question type, and, with two systems, a paired 2×2 comparison with an exact McNemar p-value,
+overall and per question type. `--out-dir` also writes `scores.jsonl` (one row per question and
+run) and `summary.json` (all aggregates, including accuracy by gold review status).
+
+Limits:
+
+- Faithfulness checks that the cited value is in the cited chunk, not that the right row and
+  column were read; the answer verdict covers that.
+- Recall/Precision@K describe the per-leaf retrieval calls, not the full-report fallback of the
+  extractor, so an answer can be correct with low Recall@K.
+- 40 gold items are still marked as pending human review; read the review-status breakdown.
+- With 100 questions, small accuracy differences will not be statistically significant.
+
 ## Output record (one JSON line per question)
 
 | Field | Content |
@@ -110,7 +217,8 @@ record = runner.run(question_id=1, question="...")
 | `status`, `reason` | `answered` / `refused` / `clarify` / `error`; reason code (`plan_invalid`, `metric_unmapped`, `facts_missing`, `gates_failed`, `data_not_gathered`, `clarify`, `llm_unavailable`, `exception:<Class>`) |
 | `text` | final Vietnamese answer or refusal, with `Nguồn:` citations |
 | `answer` | kind, exact value (string), unit, display string |
-| `sources` | facts used by the accepted program: chunk id, doc id, page, row label |
+| `sources` | facts used by the accepted program: chunk id, doc id, page, row label, raw cell text, unit text |
+| `retrieval` | each retriever `rank` call: ticker, scope, report year, leaf id, ranked chunk ids (or the error class) |
 | `evidence` | every leaf outcome gathered (Found/NotFound/...), with value, chunk, page, tool |
 | `calculation` | last solution program and the number of attempts |
 | `verification` | `passed` and per-attempt outcome and problems |
