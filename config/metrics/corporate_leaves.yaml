@@ -17,7 +17,7 @@
 - id: net_revenue
   label_vi: Doanh thu thuần về bán hàng và cung cấp dịch vụ
   aliases: [doanh thu thuần, doanh thu thuần về bán hàng và cung cấp dịch vụ,
-            doanh thu thuần bán hàng và cung cấp dịch vụ]
+            doanh thu thuần bán hàng và cung cấp dịch vụ, doanh thu]
   statement_kind: income_statement
   codes: ["10"]
   period_kind: flow
@@ -132,6 +132,8 @@
   aliases: [lnst, lợi nhuận sau thuế, lợi nhuận sau thuế thu nhập doanh nghiệp,
             lợi nhuận sau thuế tndn, lợi nhuận/(lỗ) sau thuế tndn,
             lợi nhuận/(lỗ) sau thuế thu nhập doanh nghiệp]
+  scope_aliases:
+    consolidated: [lnst hợp nhất, lợi nhuận sau thuế hợp nhất]
   statement_kind: income_statement
   codes: ["60"]
   period_kind: flow

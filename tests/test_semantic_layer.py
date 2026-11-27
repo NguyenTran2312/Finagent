@@ -36,6 +36,7 @@ TODAY_SCOPES = {
     "LNST thuộc cổ đông công ty mẹ VJC 2023": set(),
     "LNST thuộc cổ đông công ty mẹ VJC năm 2022?": set(),
     "LNST thuộc cổ đông công ty mẹ VJC năm 2023": set(),
+    "LNST hợp nhất của VJC năm 2023": set(),
     "Doanh thu VJC 2023 báo cáo riêng": {"separate"},
     "Chênh lệch doanh thu năm 2020 của công ty mẹ CTCP Vincom Retail và công ty mẹ "
     "Tổng Công ty Phát triển Đô thị Kinh Bắc là bao nhiêu triệu đồng?": {"separate"},
@@ -252,6 +253,19 @@ class SemanticLayerTest(unittest.TestCase):
             with redirect_stdout(out), redirect_stderr(err):
                 self.assertEqual(check_module.main(), 1)
         self.assertIn("x.yaml: id: bad", err.getvalue())
+
+    def test_f1_bare_doanh_thu_maps_to_net_revenue(self):
+        self.assertEqual(LAYER.resolve_metric("doanh thu", "corporate"),
+                         MetricMatch("matched", "net_revenue", None))
+
+    def test_f2_scoped_alias_implies_scope(self):
+        for template in ("corporate", "bank"):
+            with self.subTest(template=template):
+                self.assertEqual(LAYER.resolve_metric("LNST hợp nhất", template),
+                                 MetricMatch("matched", "profit_after_tax", "consolidated"))
+
+    def test_plain_lnst_implies_no_scope(self):
+        self.assertIsNone(LAYER.resolve_metric("LNST", "corporate").implied_scope)
 
 
 if __name__ == "__main__":

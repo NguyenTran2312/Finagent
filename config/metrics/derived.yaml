@@ -1,6 +1,10 @@
 # Derived metrics (v1, plan decision D9). Formulas are ordered: the first whose
 # leaves are all available gives the value, the others are cross-checks.
 # Costs may be printed negative (in parentheses), hence abs() on cost leaves.
+# Cost-sign convention: costs are mostly printed positive; in some documents they are
+# printed in parentheses (negative). Formulas that subtract a cost wrap the cost leaf in
+# abs() so both print styles give the same result. Financial expenses may be genuine
+# reversals when negative; they are not normalized here.
 # Ratios are stored as plain ratios; `display` is the default display unit.
 
 - id: gross_profit
