@@ -66,6 +66,12 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         seen = set()
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=True)
+            try:
+                hash(key)
+            except TypeError:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    "found unhashable key", key_node.start_mark) from None
             if key in seen:
                 raise yaml.constructor.ConstructorError(
                     None, None, f"duplicate key {key!r}", key_node.start_mark)
@@ -79,6 +85,8 @@ def _read_yaml(path: Path):
             return yaml.load(handle, Loader=_UniqueKeyLoader)
     except OSError as exc:
         raise DimensionError(f"{path}: cannot read file: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise DimensionError(f"{path}: file is not valid UTF-8: {exc}") from exc
     except yaml.YAMLError as exc:
         raise DimensionError(f"{path}: invalid YAML: {exc}") from exc
 
@@ -119,12 +127,15 @@ def load_dimensions(path: Path) -> Dimensions:
                    {"scopes", "periods"})
     scopes = []
     for scope_id, spec in _mapping(path, "scopes", doc["scopes"]).items():
+        if not isinstance(scope_id, str) or not scope_id.strip():
+            raise DimensionError(f"{path}: 'scopes' key {scope_id!r} must be a non-empty string")
         name = f"scopes.{scope_id}"
         spec = _mapping(path, name, spec, {"label_vi", "aliases"})
         label = spec["label_vi"]
         if not isinstance(label, str) or not label.strip():
             raise DimensionError(f"{path}: '{name}.label_vi' must be a non-empty string")
-        scopes.append(Scope(str(scope_id), label,
+        _folded_terms(path, f"{name}.aliases", spec["aliases"])  # rejects folded-empty aliases
+        scopes.append(Scope(scope_id, label,
                             _strings(path, f"{name}.aliases", spec["aliases"])))
     if not scopes:
         raise DimensionError(f"{path}: 'scopes' must not be empty")

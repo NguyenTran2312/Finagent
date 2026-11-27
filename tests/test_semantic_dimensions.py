@@ -173,6 +173,58 @@ class SemanticDimensionsLoadTest(unittest.TestCase):
     def test_empty_fiscal_year_ends_loads(self):
         self.assertEqual(load_fiscal_year_ends(FYE_PATH), {})
 
+    def assert_dim_error_says(self, loader, path, *fragments):
+        with self.assertRaises(DimensionError) as ctx:
+            loader(path)
+        for fragment in (path.name, *fragments):
+            self.assertIn(fragment, str(ctx.exception))
+
+    def scopes_doc(self, scopes):
+        return self.good_doc() | {"scopes": scopes}
+
+    def test_scope_alias_empty_after_folding_is_rejected(self):
+        for alias in ["!!!", "...", " - / "]:
+            with self.subTest(alias=alias):
+                doc = self.good_doc()
+                doc["scopes"]["separate"]["aliases"].append(alias)
+                self.assert_dim_error_says(load_dimensions, self.write("punct.yaml", doc),
+                                           "scopes.separate.aliases", repr(alias),
+                                           "empty after folding")
+
+    def test_scope_ids_must_be_non_empty_strings(self):
+        spec = self.good_doc()["scopes"]["consolidated"]
+        for scope_id in ["", "   ", 1, 2.5, True, None]:
+            with self.subTest(scope_id=scope_id):
+                doc = self.scopes_doc({scope_id: spec})
+                self.assert_dim_error_says(load_dimensions, self.write("scope_id.yaml", doc),
+                                           repr(scope_id), "non-empty string")
+
+    def test_numeric_and_string_scope_ids_do_not_collide(self):
+        good = self.good_doc()["scopes"]
+        doc = self.scopes_doc({1: good["consolidated"], "1": good["separate"]})
+        self.assert_dim_error_says(load_dimensions, self.write("collide.yaml", doc),
+                                   "1", "non-empty string")
+
+    def test_valid_scope_aliases_keep_written_form(self):
+        dims = load_dimensions(DIMENSIONS_PATH)
+        self.assertEqual([(s.id, s.label_vi, s.aliases) for s in dims.scopes], [
+            ("consolidated", "Báo cáo hợp nhất", ("hợp nhất",)),
+            ("separate", "Báo cáo riêng", ("riêng lẻ", "báo cáo riêng", "công ty mẹ"))])
+
+    def test_unhashable_yaml_key_is_dimension_error(self):
+        for loader in (load_dimensions, load_fiscal_year_ends):
+            with self.subTest(loader=loader.__name__):
+                path = self.write("unhashable.yaml", "? [a, b]\n: 1\n")
+                self.assert_dim_error_says(loader, path, "invalid YAML", "unhashable key",
+                                           "line 1")
+
+    def test_non_utf8_file_is_dimension_error(self):
+        for loader in (load_dimensions, load_fiscal_year_ends):
+            with self.subTest(loader=loader.__name__):
+                path = self.tmp / "latin1.yaml"
+                path.write_bytes("HSG:\n  2017: \"09-30\"  # h\xe9\n".encode("latin-1"))
+                self.assert_dim_error_says(loader, path, "not valid UTF-8")
+
 
 if __name__ == "__main__":
     unittest.main()
