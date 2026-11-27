@@ -70,6 +70,9 @@ class TickerTemplates:
         key = _normalize(ticker)
         return key is not None and key in self._mapping
 
+    def items(self) -> tuple[tuple[str, str], ...]:
+        return tuple(sorted(self._mapping.items()))
+
     def calculation_templates(self) -> dict[str, Template]:
         return {k: v for k, v in self._mapping.items() if v in _CALCULATION_TEMPLATES}
 

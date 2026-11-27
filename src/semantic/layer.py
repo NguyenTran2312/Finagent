@@ -5,14 +5,19 @@ arguments and of the definitions loaded at construction. Load errors raise at st
 fallback and no partial load.
 """
 import functools
+import hashlib
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from typing import Literal
 
 from src.calculation.metric_tree import (
     DEFAULT_METRICS_DIR,
     TEMPLATES,
+    DerivedDef,
     LeafDef,
     MetricTree,
     Template,
@@ -33,6 +38,8 @@ DEFAULT_SEMANTIC_DIR = _ROOT / "config" / "semantic"
 DEFAULT_COMPANIES_CSV = _ROOT / "data" / "code_stock.csv"
 DIMENSIONS_FILE = "dimensions.yaml"
 FISCAL_YEAR_ENDS_FILE = "fiscal_year_ends.yaml"
+# Bump when a parsing rule in src/semantic/ changes meaning (spec 5.8); the golden test pins it.
+SEMANTIC_FINGERPRINT_VERSION = 1
 
 _NEVER = re.compile(r"(?!x)x")
 
@@ -104,6 +111,9 @@ class SemanticLayer:
                              for s in dimensions.scopes}
         self._scope_patterns = tuple((scope, _whole_words(terms))
                                      for scope, terms in self._scope_terms.items())
+        self.fingerprint: str = hashlib.sha256(json.dumps(
+            fingerprint_document(self), sort_keys=True, ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
 
     # ---- construction -------------------------------------------------
     @classmethod
@@ -254,6 +264,54 @@ class SemanticLayer:
 
     def mask_annual(self, folded: str) -> str:
         return self.dimensions.annual.mask_explicit(folded)
+
+
+def _encode(value):
+    """JSON-ready, order-stable encoding of a definition value (spec 5.8, value encoding)."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, Enum):
+        return str(value.value)
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, str):
+        return value
+    if hasattr(value, "text") and hasattr(value, "refs"):  # Formula
+        return value.text
+    if isinstance(value, (set, frozenset)):
+        return sorted(_encode(v) for v in value)
+    if isinstance(value, (tuple, list)):
+        return [_encode(v) for v in value]
+    raise TypeError(f"cannot fingerprint a {type(value).__name__} value")
+
+
+def _definition(node: LeafDef | DerivedDef) -> dict:
+    return {f.name: _encode(getattr(node, f.name)) for f in fields(node)}
+
+
+def fingerprint_document(layer: SemanticLayer) -> dict:
+    """The effective definitions the layer holds, as a JSON-ready document (spec 5.8)."""
+    leaves = sorted((leaf for t in TEMPLATES for leaf in layer.tree.leaves(t)),
+                    key=lambda leaf: (leaf.template, leaf.id))
+    derived = {n.id: n for t in TEMPLATES for n in layer._nodes[t] if isinstance(n, DerivedDef)}
+    dims = layer.dimensions
+    entities = layer.entities.definition()
+    return {
+        "version": SEMANTIC_FINGERPRINT_VERSION,
+        "leaves": [_definition(leaf) for leaf in leaves],
+        "derived": [_definition(derived[i]) for i in sorted(derived)],
+        "dimensions": {
+            "scopes": [{"id": s.id, "label_vi": s.label_vi, "aliases": list(s.aliases)}
+                       for s in sorted(dims.scopes, key=lambda s: s.id)],
+            "annual": {"words": list(dims.annual.words), "phrases": list(dims.annual.phrases),
+                       "explicit": list(dims.annual.explicit)},
+        },
+        "fiscal_year_ends": sorted([ticker, year, f"{month:02d}-{day:02d}"]
+                                   for ticker, years in layer.fiscal_year_ends.items()
+                                   for year, (month, day) in years.items()),
+        "entities": {"companies": entities["companies"], "keys": entities["keys"]},
+        "templates": [[ticker, template] for ticker, template in layer.templates.items()],
+    }
 
 
 @functools.lru_cache(maxsize=1)

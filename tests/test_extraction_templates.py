@@ -109,5 +109,12 @@ class LintReviewedTests(unittest.TestCase):
         self.assertIn("missing from config", problems[1])
 
 
+class TickerTemplatesItemsTests(unittest.TestCase):
+    def test_items_sorted_all_templates(self):
+        templates = TickerTemplates({"VJC": "corporate", "ACB": "bank", "FTS": "securities"})
+        self.assertEqual(templates.items(),
+                         (("ACB", "bank"), ("FTS", "securities"), ("VJC", "corporate")))
+
+
 if __name__ == "__main__":
     unittest.main()
