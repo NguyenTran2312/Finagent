@@ -47,6 +47,12 @@ class SemanticBoundaryTests(unittest.TestCase):
             "    assert getattr(old, name) is getattr(new, name), name\n")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_check_cli_exits_zero(self):
+        result = subprocess.run([sys.executable, "-X", "utf8", "-m", "src.semantic.check"],
+                                cwd=REPO_ROOT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("corporate", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
