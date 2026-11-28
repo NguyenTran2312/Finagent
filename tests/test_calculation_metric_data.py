@@ -4,7 +4,7 @@ import unittest
 
 from src.calculation.metric_tree import MetricTree
 from src.calculation.units import Dimension
-from src.query_paraphrase.metric_catalog import METRIC_CATALOG
+from src.semantic import default_layer
 
 CORPORATE_LEAVES = (
     "gross_revenue", "net_revenue", "cost_of_goods_sold", "gross_profit_reported",
@@ -82,7 +82,7 @@ class MetricDataTest(unittest.TestCase):
 
     def test_catalog_ids_reused(self):
         for node_id in CATALOG_STATEMENT_IDS:
-            self.assertIn(node_id, METRIC_CATALOG)
+            self.assertIn(node_id, default_layer().metric_ids())
             self.assertEqual(self.tree.kind(node_id), "leaf", node_id)
             self.assertTrue(self.tree.applies(node_id, "corporate"), node_id)
 

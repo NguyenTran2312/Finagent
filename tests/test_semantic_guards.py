@@ -1,9 +1,11 @@
+import importlib.util
 import json
 import unittest
 from pathlib import Path
 
 import re
 
+import src.agent.metrics as agent_metrics
 from src.calculation.metric_tree import MetricTree, TEMPLATES
 from src.query_paraphrase import prompts
 from src.semantic import default_layer
@@ -37,6 +39,23 @@ class SemanticGuardTests(unittest.TestCase):
         for metric_id in default_layer().metric_ids():
             self.assertIsNone(re.search(rf"(?<![A-Za-z0-9_]){re.escape(metric_id)}(?![A-Za-z0-9_])",
                                         prompts._INSTRUCTIONS), metric_id)
+
+    def test_no_module_imports_metric_catalog(self):
+        root = FIXTURES.parent.parent
+        hits = []
+        for top in ("src", "scripts", "app", "tests"):
+            for path in (root / top).rglob("*.py"):
+                if "__pycache__" in path.parts:
+                    continue
+                if "metric_catalog" in path.read_text(encoding="utf-8", errors="replace"):
+                    hits.append(path.relative_to(root).as_posix())
+        self.assertEqual(hits, ["tests/test_semantic_guards.py"])
+
+    def test_catalog_to_tree_is_gone(self):
+        self.assertFalse(hasattr(agent_metrics, "CATALOG_TO_TREE"))
+
+    def test_metric_catalog_module_absent(self):
+        self.assertIsNone(importlib.util.find_spec("src.query_paraphrase.metric_catalog"))
 
 
 if __name__ == "__main__":
