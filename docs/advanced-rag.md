@@ -95,6 +95,28 @@ question file is refused. Every record must also carry the same `manifest_id`, a
 repeat. A final line left incomplete by an interruption is removed and reported on stderr; any
 other malformed line is an error. Records are flushed and fsynced one at a time.
 
+### Semantic fingerprint, official runs and per-stage tokens
+
+- **Fingerprint.** The manifest has `semantic: {fingerprint, version, vocabulary_chars}`, computed
+  from the effective semantic definitions (metrics, scopes, fiscal year-ends, entities, templates;
+  see `docs/semantic-layer.md`). Every record carries `semantic_fingerprint`. Because `manifest_id`
+  hashes the manifest, `--resume` refuses a changed fingerprint. The scorer refuses to combine files
+  with different fingerprints (no override); records that predate the field are scored only when
+  none of the files used together has it, and the report then says "semantic identity not recorded".
+- **`--official`.** `run_experiment.py --official` refuses to start unless git is available, `HEAD`
+  resolves and `git status --porcelain --untracked-files=all` is empty. The manifest's `code` entry is
+  `{commit, dirty, untracked, official}`. Runs without the flag are exploratory. The scorer labels a
+  consistency or paired result "official" only when every run used is official, at one commit, with
+  one fingerprint.
+- **Per-stage tokens.** Each record's telemetry has `tokens_by_stage`: for each reply schema,
+  `{calls, input_tokens, output_tokens, complete}`, summed over the question's calls. Missing usage
+  stays missing. The scorer reports planner (`QueryPlan`) input tokens per question and per-schema
+  aggregates. Prompt size is measured, not optimized.
+- **Comparability.** The planner now sees the full metric vocabulary and the validator recognizes many
+  more terms, so pilot results from before the semantic layer are not comparable with later results
+  (spec section 9). Re-run the baseline for both systems; the first official run is the per-stage
+  token baseline.
+
 From Python:
 
 ```python
