@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from collections import Counter
@@ -20,9 +21,11 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 
+from config.settings import ParaphraseSettings, load_paraphrase_settings, recorded_paraphrase_settings
 from src.agent.agent import ReasoningAgent
 from src.agent.experiment import (
     ADAPTIVE_FIELDS,
+    MANIFEST_VERSION,
     SYSTEMS,
     Pricing,
     RetrievalCounter,
@@ -49,10 +52,10 @@ from src.calculation import Dimension, Quantity
 from src.extraction.extractor import LeafExtractor
 from src.extraction.retrieval import RankedTable
 from src.query_paraphrase import QueryParaphraser, QueryPlan
-from src.query_paraphrase.prompts import vocabulary_block
+from src.query_paraphrase.prompts import build_paraphrase_prompt, vocabulary_block
 from src.semantic import default_layer
 from src.semantic.layer import DEFAULT_METRICS_DIR, DEFAULT_SEMANTIC_DIR, SEMANTIC_FINGERPRINT_VERSION, SemanticLayer
-from tests.agent_fixtures import ScriptedLlm
+from tests.agent_fixtures import ScriptedLlm, planner_cases, planner_env
 from tests.extraction_fixtures import record
 from tests.test_extraction_extractor import default_store, doc, is_rows, is_table, store_of, templates, tree
 from tests.test_query_validation import REGISTRY, SETTINGS, plan, sq
@@ -371,11 +374,27 @@ class TelemetryTest(unittest.TestCase):
         self.assertEqual((counter.calls, counter.log[-1]["error"], counter.log[-1]["ranked"]), (2, "RuntimeError", None))
 
 
+def bound(max_subqueries=8, *, system="advanced_rag", model="test-model", semantic=None, **extra):
+    """The smallest manifest a provenance-bound runner accepts: this version, the runner's system,
+    config, model, sampling (unset, as run_manifest records it) and semantic fingerprint, and the
+    planner settings."""
+    return {"manifest_version": MANIFEST_VERSION, "system": system,
+            "config": dataclasses.asdict(experiment_config(system)),
+            "llm": {"model": model, "temperature": None, "seed": None},
+            "semantic": {"fingerprint": (semantic or default_layer()).fingerprint},
+            "paraphrase": ParaphraseSettings(max_subqueries=max_subqueries).model_dump(), **extra}
+
+
+BOUND = bound()  # advanced_rag, "test-model", the default layer, SETTINGS' planner settings
+BOUND_ID = manifest_id(BOUND)
+
+
 class RunRecordTest(unittest.TestCase):
     def runner(self, *replies, config=ADVANCED, semantic=None):
         built = {}
 
-        def build(config, *, llm, db, bm25_dir, chroma_dir, retriever_wrapper, semantic=None):
+        def build(config, *, llm, db, bm25_dir, chroma_dir, retriever_wrapper, semantic=None,
+                  paraphrase_settings=None):
             built.update(config=config, wrapper=retriever_wrapper)
             agent, _, _ = make_agent(config=config)
             # Route the agent's LLM through the runner's counters.
@@ -383,10 +402,12 @@ class RunRecordTest(unittest.TestCase):
                                                    settings=SETTINGS, provider_errors=(LlmUnavailable,)),
                                   tree, templates, agent._extractor_factory, llm, config)
 
-        runner = open_runner("advanced_rag" if config is ADVANCED else "agentic_rag", db=Path("db"),
+        system = "advanced_rag" if config is ADVANCED else "agentic_rag"
+        manifest = BOUND if system == "advanced_rag" and semantic is None else bound(system=system, semantic=semantic)
+        runner = open_runner(system, db=Path("db"),
                              bm25_dir=Path("bm25"), chroma_dir=Path("chroma"), model="test-model",
-                             manifest_id="run-1", llm=ScriptedLlm(*replies), build=build,
-                             semantic=semantic or default_layer())
+                             manifest=manifest, manifest_id=manifest_id(manifest), llm=ScriptedLlm(*replies),
+                             build=build, semantic=semantic or default_layer())
         return runner, built
 
     def test_exception_keeps_the_calls_made_before_it(self):
@@ -395,7 +416,7 @@ class RunRecordTest(unittest.TestCase):
             rec = runner.run(3, Q_LOOKUP)
         self.assertIn("agent run failed for id 3", logs.output[0])
         self.assertEqual((rec["status"], rec["reason"], rec["manifest_id"]),
-                         ("error", "exception:RuntimeError", "run-1"))
+                         ("error", "exception:RuntimeError", BOUND_ID))
         telemetry = rec["telemetry"]
         self.assertEqual((telemetry["llm_calls"], telemetry["llm_calls_by_stage"], telemetry["retrieval_calls"],
                           telemetry["tokens"]), (2, {"QueryPlan": 1, "SolutionDraft": 1}, 0, None))
@@ -410,7 +431,7 @@ class RunRecordTest(unittest.TestCase):
         rec = runner.run(7, Q_LOOKUP)
         json.dumps(rec, ensure_ascii=False)  # serializable
         self.assertEqual((rec["id"], rec["system"], rec["model"], rec["status"], rec["reason"],
-                          rec["manifest_id"]), (7, "advanced_rag", "test-model", "answered", None, "run-1"))
+                          rec["manifest_id"]), (7, "advanced_rag", "test-model", "answered", None, BOUND_ID))
         self.assertEqual(rec["config"]["max_repairs"], 0)
         self.assertEqual(rec["answer"], {"kind": "quantity", "value": {"value": "-1950254195864",
                                                                        "dimension": "money"},
@@ -451,6 +472,124 @@ class RunRecordTest(unittest.TestCase):
         open_runner("advanced_rag", db=Path("db"), bm25_dir=Path("bm25"), chroma_dir=Path("chroma"),
                     llm=ScriptedLlm(), semantic=layer, build=lambda *a, **k: seen.update(k))
         self.assertIs(seen["semantic"], layer)
+
+    def test_open_runner_passes_the_given_planner_settings_to_build(self):
+        settings, seen = ParaphraseSettings(max_subqueries=3), {}
+        open_runner("advanced_rag", db=Path("db"), bm25_dir=Path("bm25"), chroma_dir=Path("chroma"),
+                    llm=ScriptedLlm(), paraphrase_settings=settings, build=lambda *a, **k: seen.update(k))
+        self.assertIs(seen["paraphrase_settings"], settings)
+
+    def test_open_runner_resolves_planner_settings_when_none_given(self):
+        seen = {}
+        with planner_env(max_subqueries="2"):
+            open_runner("advanced_rag", db=Path("db"), bm25_dir=Path("bm25"), chroma_dir=Path("chroma"),
+                        llm=ScriptedLlm(), build=lambda *a, **k: seen.update(k))
+        self.assertEqual(seen["paraphrase_settings"], ParaphraseSettings(max_subqueries=2))
+
+    def test_environment_change_after_resolution_does_not_reach_the_planner(self):
+        with planner_env(max_subqueries="8"):
+            settings = load_paraphrase_settings()
+        with planner_env(max_subqueries="1"):  # changed after resolution, before the agent is built
+            runner = open_runner("advanced_rag", db=Path("x.sqlite3"), bm25_dir=Path("bm25"),
+                                 chroma_dir=Path("chroma"), llm=ScriptedLlm(), paraphrase_settings=settings)
+            paraphraser = runner._agent._paraphraser
+            prompt = build_paraphrase_prompt(Q_LOOKUP, [], settings=paraphraser._settings,
+                                             semantic=paraphraser._semantic)
+        self.assertIs(paraphraser._settings, settings)
+        self.assertEqual(paraphraser._settings.max_subqueries, 8)
+        self.assertEqual(prompt, build_paraphrase_prompt(Q_LOOKUP, [], settings=ParaphraseSettings(),
+                                                         semantic=paraphraser._semantic))
+
+    def open_bound(self, build=None, **kwargs):
+        return open_runner("advanced_rag", db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=Path("chroma"),
+                           model="test-model", llm=ScriptedLlm(), build=build, **kwargs)
+
+    def test_bound_runner_with_omitted_settings_uses_the_manifests_settings(self):
+        manifest = bound(max_subqueries=8)
+        with planner_env(max_subqueries="1"):  # the environment disagrees with the manifest
+            runner = self.open_bound(manifest=manifest)
+        self.assertEqual(runner._agent._paraphraser._settings, ParaphraseSettings(max_subqueries=8))
+        self.assertEqual(runner.manifest_id, manifest_id(manifest))
+
+    def test_bound_runner_accepts_matching_settings(self):
+        settings, seen = ParaphraseSettings(max_subqueries=8), {}
+        runner = self.open_bound(manifest=bound(8), manifest_id=manifest_id(bound(8)), paraphrase_settings=settings,
+                                 build=lambda *a, **k: seen.update(k))
+        self.assertIs(seen["paraphrase_settings"], settings)
+        self.assertEqual(runner.manifest_id, manifest_id(bound(8)))
+
+    def test_bound_runner_rejects_mismatched_settings(self):
+        build = mock.Mock()
+        with self.assertRaises(ValueError) as caught:
+            self.open_bound(manifest=bound(8), paraphrase_settings=ParaphraseSettings(max_subqueries=1), build=build)
+        self.assertIn("planner settings", str(caught.exception))
+        build.assert_not_called()
+
+    def test_manifest_id_without_its_manifest_is_rejected(self):
+        build = mock.Mock()
+        for settings in (None, ParaphraseSettings()):
+            with self.subTest(settings=settings), self.assertRaises(ValueError) as caught:
+                self.open_bound(manifest_id=manifest_id(bound(8)), paraphrase_settings=settings, build=build)
+            self.assertIn("manifest", str(caught.exception))
+        build.assert_not_called()
+
+    def test_manifest_id_must_be_the_manifests_id(self):
+        build = mock.Mock()
+        with self.assertRaises(ValueError):
+            self.open_bound(manifest=bound(8), manifest_id="another-run", build=build)
+        build.assert_not_called()
+
+    def test_bound_runner_rejects_manifests_without_valid_planner_provenance(self):
+        legacy = {key: value for key, value in bound(8).items() if key != "paraphrase"}
+        cases = {"version 2": dict(bound(8), manifest_version=2), "no version": {"paraphrase": bound(8)["paraphrase"]},
+                 "no settings": legacy, "settings not a mapping": dict(bound(8), paraphrase="8"),
+                 "invalid settings": dict(bound(8), paraphrase=dict(bound(8)["paraphrase"], max_subqueries=0)),
+                 "unknown setting": dict(bound(8), paraphrase=dict(bound(8)["paraphrase"], extra=1)),
+                 "not a mapping": ["manifest"]}
+        build = mock.Mock()
+        for name, manifest in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.open_bound(manifest=manifest, build=build)
+        build.assert_not_called()
+
+    def test_recorded_planner_settings_follow_one_contract(self):
+        for name, (value, valid) in planner_cases().items():
+            with self.subTest(name):
+                if valid:
+                    settings = recorded_paraphrase_settings(value)
+                    self.assertEqual(json.dumps(settings.model_dump(), sort_keys=True), json.dumps(value, sort_keys=True))
+                else:
+                    with self.assertRaises(ValueError):
+                        recorded_paraphrase_settings(value)
+
+    def test_runtime_binding_enforces_the_planner_contract(self):
+        for name, (value, valid) in planner_cases().items():
+            with self.subTest(name):
+                manifest, build = dict(bound(8), paraphrase=value), mock.Mock()
+                if valid:
+                    self.open_bound(manifest=manifest, build=build)
+                    self.assertEqual(json.dumps(build.call_args.kwargs["paraphrase_settings"].model_dump(),
+                                                sort_keys=True), json.dumps(value, sort_keys=True))
+                else:
+                    with self.assertRaises(ValueError):
+                        self.open_bound(manifest=manifest, build=build)
+                    build.assert_not_called()
+
+    def test_given_settings_with_noncanonical_types_are_rejected(self):
+        manifest = bound(1)  # max_subqueries 1
+        lax = ParaphraseSettings.model_construct(**dict(ParaphraseSettings().model_dump(), max_subqueries=True))
+        self.assertEqual(lax.model_dump(), manifest["paraphrase"])  # dict equality cannot tell True from 1
+        with self.assertRaises(ValueError):
+            self.open_bound(manifest=manifest, paraphrase_settings=lax, build=mock.Mock())
+        with self.assertRaises(ValueError):
+            self.open_bound(manifest=manifest, paraphrase_settings=manifest["paraphrase"], build=mock.Mock())
+
+    def test_unbound_runner_still_resolves_the_environment(self):
+        seen = {}
+        with planner_env(max_subqueries="3"):
+            runner = self.open_bound(build=lambda *a, **k: seen.update(k))
+        self.assertEqual(seen["paraphrase_settings"], ParaphraseSettings(max_subqueries=3))
+        self.assertIsNone(runner.manifest_id)
 
     def test_hybrid_retrieval_requires_a_chroma_dir(self):
         with self.assertRaises(ValueError):
@@ -599,7 +738,7 @@ class ManifestTest(unittest.TestCase):
     def test_manifest_has_semantic_identity(self):
         layer = default_layer()
         manifest = self.manifest(semantic=layer)
-        self.assertEqual(manifest["manifest_version"], 2)
+        self.assertEqual(manifest["manifest_version"], 3)
         self.assertEqual(manifest["semantic"], {"fingerprint": layer.fingerprint,
                                                 "version": SEMANTIC_FINGERPRINT_VERSION,
                                                 "vocabulary_chars": len(vocabulary_block(layer))})
@@ -623,6 +762,167 @@ class ManifestTest(unittest.TestCase):
         self.assertNotEqual(manifest_id(first), manifest_id(second))
         self.assertEqual(_load_script()._manifest_differences(first, second), ["semantic"])
 
+    def test_manifest_records_the_planner_settings(self):
+        settings = ParaphraseSettings(max_subqueries=3, max_history_turns=1)
+        self.assertEqual(self.manifest(paraphrase_settings=settings)["paraphrase"], settings.model_dump())
+        with planner_env():
+            self.assertEqual(self.manifest()["paraphrase"], ParaphraseSettings().model_dump())
+        with planner_env(max_input_chars="100"):
+            self.assertEqual(self.manifest()["paraphrase"]["max_input_chars"], 100)
+
+    def test_identical_planner_settings_give_identical_manifest_ids(self):
+        with planner_env(max_subqueries="8"):
+            from_env = manifest_id(self.manifest())
+        self.assertEqual(from_env, manifest_id(self.manifest(paraphrase_settings=ParaphraseSettings())))
+        self.assertEqual(manifest_id(self.manifest(paraphrase_settings=ParaphraseSettings(max_subqueries=8))),
+                         from_env)
+
+    def test_max_subqueries_8_to_1_changes_the_manifest_id(self):
+        with planner_env(max_subqueries="8"):
+            first = self.manifest()
+        with planner_env(max_subqueries="1"):
+            second = self.manifest()
+        self.assertNotEqual(manifest_id(first), manifest_id(second))
+        self.assertEqual(_load_script()._manifest_differences(first, second), ["paraphrase"])
+
+    def test_every_planner_setting_changes_the_manifest_id(self):
+        base = manifest_id(self.manifest(paraphrase_settings=ParaphraseSettings()))
+        for change in ({"max_subqueries": 1}, {"max_history_turns": 0}, {"max_input_chars": 100},
+                       {"default_report_scope": "separate"}, {"notes_fallback": False}):
+            with self.subTest(change=change):
+                changed = self.manifest(paraphrase_settings=ParaphraseSettings(**change))
+                self.assertNotEqual(base, manifest_id(changed))
+
+    def test_python_api_runner_follows_its_manifest_not_the_environment(self):
+        with planner_env(max_subqueries="8"):
+            manifest = self.manifest()
+        with planner_env(max_subqueries="1"):
+            runner = open_runner("advanced_rag", db=Path("x.sqlite3"), bm25_dir=Path("bm25"),
+                                 chroma_dir=Path("chroma"), model="m", llm=ScriptedLlm(), manifest=manifest,
+                                 manifest_id=manifest_id(manifest))
+            with self.assertRaises(ValueError):  # the settings this environment resolves to disagree
+                open_runner("advanced_rag", db=Path("x.sqlite3"), bm25_dir=Path("bm25"),
+                            chroma_dir=Path("chroma"), model="m", llm=ScriptedLlm(), manifest=manifest,
+                            paraphrase_settings=load_paraphrase_settings())
+        self.assertEqual(runner._agent._paraphraser._settings.max_subqueries, 8)
+        self.assertEqual(runner.manifest_id, manifest_id(manifest))
+
+    # --- runtime binding: system, config, model, semantic fingerprint -------------------------
+    def bind(self, system, manifest, **kwargs):
+        """open_runner bound to ``manifest``, with no injected LLM: the OpenAI client is patched,
+        so a rejection must come before it (and the agent) is built."""
+        kwargs.setdefault("model", "m")
+        build = kwargs.pop("build", None) or mock.Mock()
+        with mock.patch("src.agent.llm.openai_llm") as client:
+            runner = open_runner(system, db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=Path("chroma"),
+                                 manifest=manifest, build=build, **kwargs)
+        return runner, client, build
+
+    def assert_bind_rejected(self, system, manifest, text, **kwargs):
+        build = mock.Mock()
+        with mock.patch("src.agent.llm.openai_llm") as client, self.assertRaises(ValueError) as caught:
+            open_runner(system, db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=Path("chroma"),
+                        manifest=manifest, build=build, **{"model": "m", **kwargs})
+        self.assertIn(text, str(caught.exception))
+        client.assert_not_called()
+        build.assert_not_called()
+
+    def system_manifest(self, system):
+        return self.manifest(system, paraphrase_settings=ParaphraseSettings())
+
+    def test_advanced_manifest_bound_to_agentic_runtime_is_rejected(self):
+        self.assert_bind_rejected("agentic_rag", self.system_manifest("advanced_rag"), "system")
+
+    def test_agentic_manifest_bound_to_advanced_runtime_is_rejected(self):
+        self.assert_bind_rejected("advanced_rag", self.system_manifest("agentic_rag"), "system")
+
+    def test_same_system_with_mismatched_config_is_rejected(self):
+        good = self.system_manifest("advanced_rag")
+        config = good["config"]
+        cases = {"adaptive field": dict(config, max_repairs=3), "shared field": dict(config, max_locator_calls=5),
+                 "bool for int": dict(config, max_repairs=False), "float for int": dict(config, max_repairs=0.0),
+                 "missing field": {k: v for k, v in config.items() if k != "max_repairs"},
+                 "unknown field": dict(config, extra=1), "other system's config":
+                 dataclasses.asdict(experiment_config("agentic_rag")), "not a mapping": None}
+        for name, changed in cases.items():
+            with self.subTest(name):
+                self.assert_bind_rejected("advanced_rag", dict(good, config=changed), "config")
+
+    def test_model_or_semantic_fingerprint_mismatch_is_rejected(self):
+        good = self.system_manifest("advanced_rag")
+        self.assert_bind_rejected("advanced_rag", good, "model", model="other-model")
+        self.assert_bind_rejected("advanced_rag", dict(good, llm=None), "model")
+        self.assert_bind_rejected("advanced_rag", dict(good, semantic={"fingerprint": "0" * 64}), "semantic")
+
+    def test_valid_bindings_for_both_systems_are_accepted(self):
+        for system in SYSTEMS:
+            with self.subTest(system):
+                manifest = self.system_manifest(system)
+                runner, client, build = self.bind(system, manifest, manifest_id=manifest_id(manifest))
+                self.assertEqual((runner.system, runner.config, runner.model, runner.manifest_id),
+                                 (system, experiment_config(system), "m", manifest_id(manifest)))
+                client.assert_called_once()
+                self.assertEqual(build.call_args.args, (experiment_config(system),))
+
+    # --- sampling (temperature, seed) follows the manifest -------------------------------------
+    def sampling_manifest(self, temperature, seed):
+        return self.manifest(paraphrase_settings=ParaphraseSettings(), temperature=temperature, seed=seed)
+
+    def sent_sampling(self, manifest, **kwargs):
+        _, client, _ = self.bind("advanced_rag", manifest, **kwargs)
+        client.assert_called_once()
+        return client.call_args.kwargs["temperature"], client.call_args.kwargs["seed"]
+
+    def test_omitted_sampling_arguments_use_the_manifests_values(self):
+        sent = self.sent_sampling(self.sampling_manifest(0.0, 7))
+        self.assertEqual(sent, (0.0, 7))
+        self.assertEqual(tuple(map(type, sent)), (float, int))  # zero is a value, not "unset"
+        self.assertEqual(self.sent_sampling(self.sampling_manifest(None, None)), (None, None))
+
+    def test_contradicting_sampling_arguments_are_rejected_before_the_client(self):
+        recorded = self.sampling_manifest(0.0, 7)
+        unset = self.sampling_manifest(None, None)
+        cases = {"temperature 0.8": (recorded, {"temperature": 0.8}, "temperature"),
+                 "seed 99": (recorded, {"seed": 99}, "seed"),
+                 "explicit null temperature for 0.0": (recorded, {"temperature": None}, "temperature"),
+                 "explicit null seed for 7": (recorded, {"seed": None}, "seed"),
+                 "int temperature for 0.0": (recorded, {"temperature": 0}, "temperature"),
+                 "bool seed for 7": (recorded, {"seed": True}, "seed"),
+                 "zero temperature for null": (unset, {"temperature": 0.0}, "temperature"),
+                 "zero seed for null": (unset, {"seed": 0}, "seed")}
+        for name, (manifest, kwargs, text) in cases.items():
+            with self.subTest(name):
+                self.assert_bind_rejected("advanced_rag", manifest, text, **kwargs)
+
+    def test_matching_explicit_sampling_arguments_are_accepted(self):
+        for temperature, seed in ((0.0, 7), (None, None), (0.8, 0)):
+            with self.subTest(temperature=temperature, seed=seed):
+                manifest = self.sampling_manifest(temperature, seed)
+                self.assertEqual(self.sent_sampling(manifest, temperature=temperature, seed=seed),
+                                 (temperature, seed))
+
+    def test_manifest_without_recorded_sampling_is_rejected(self):
+        good = self.sampling_manifest(0.0, 7)
+        for name in ("temperature", "seed"):
+            with self.subTest(name):
+                llm = {k: v for k, v in good["llm"].items() if k != name}
+                self.assert_bind_rejected("advanced_rag", dict(good, llm=llm), name)
+
+    def test_unbound_runner_sampling_is_unchanged(self):
+        for kwargs, sent in (({}, (None, None)), ({"temperature": 0.8, "seed": 99}, (0.8, 99)),
+                             ({"temperature": None, "seed": None}, (None, None))):
+            with self.subTest(**kwargs), mock.patch("src.agent.llm.openai_llm") as client:
+                open_runner("advanced_rag", db=Path("x.sqlite3"), bm25_dir=Path("bm25"),
+                            chroma_dir=Path("chroma"), model="m", build=mock.Mock(), **kwargs)
+                self.assertEqual((client.call_args.kwargs["temperature"], client.call_args.kwargs["seed"]), sent)
+
+    def test_both_systems_record_the_same_planner_settings(self):
+        settings = ParaphraseSettings(max_subqueries=4)
+        advanced = self.manifest("advanced_rag", paraphrase_settings=settings)
+        agentic = self.manifest("agentic_rag", paraphrase_settings=settings)
+        self.assertEqual(advanced["paraphrase"], agentic["paraphrase"])
+        self.assertEqual(_load_script()._manifest_differences(advanced, agentic), ["config", "system"])
+
     def test_manifest_defaults_to_the_default_layer(self):
         self.assertEqual(self.manifest()["semantic"]["fingerprint"], default_layer().fingerprint)
 
@@ -630,6 +930,57 @@ class ManifestTest(unittest.TestCase):
         manifest = self.manifest(repo_root=self.tmp)
         git = {key: value for key, value in manifest["code"].items() if key != "official"}  # official is a flag
         self.assertEqual(git, {"commit": None, "dirty": None, "untracked": None})
+
+
+_FIXTURE_PROBE = r"""
+import json, subprocess, sys
+root = sys.argv[1]
+sys.path[:0] = [root + "/src", root]
+from tests.agent_fixtures import planner_env
+
+def native():  # what a child process inherits: names, and whether each value is empty (never values)
+    code = "import json, os; print(json.dumps(sorted([k, v == ''] for k, v in os.environ.items())))"
+    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True)
+    return json.loads(done.stdout)
+
+def git():
+    return subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True).returncode
+
+before, git_before = native(), git()
+with planner_env(max_subqueries="1"):
+    inside, git_inside = native(), git()
+after, git_after = native(), git()
+print(json.dumps({"before": before, "inside": inside, "after": after, "git": [git_before, git_inside, git_after]}))
+"""
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class PlannerEnvFixtureTest(unittest.TestCase):
+    """planner_env touches only FINAGENT_PARAPHRASE_* entries of the native process environment."""
+
+    def test_unrelated_entries_and_git_survive_the_fixture(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FINAGENT_PARAPHRASE_")}
+        env.update({"GIT_CONFIG_NOSYSTEM": "", "FINAGENT_TEST_EMPTY_PROBE": ""})  # native empty values
+        done = subprocess.run([sys.executable, "-X", "utf8", "-c", _FIXTURE_PROBE, str(PROJECT_ROOT)],
+                              env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        seen = json.loads(done.stdout)
+        before = [tuple(item) for item in seen["before"]]
+        for probe in ("GIT_CONFIG_NOSYSTEM", "FINAGENT_TEST_EMPTY_PROBE"):
+            self.assertIn((probe, True), before)
+        self.assertEqual([tuple(item) for item in seen["after"]], before)
+        self.assertEqual(sorted([tuple(item) for item in seen["inside"]]),
+                         sorted(before + [("FINAGENT_PARAPHRASE_MAX_SUBQUERIES", False)]))
+        self.assertEqual(seen["git"], [0, 0, 0])
+
+    def test_only_the_given_planner_variables_are_set_and_restored(self):
+        os.environ["FINAGENT_PARAPHRASE_MAX_HISTORY_TURNS"] = "2"
+        self.addCleanup(os.environ.pop, "FINAGENT_PARAPHRASE_MAX_HISTORY_TURNS", None)
+        with planner_env(max_subqueries="1"):
+            self.assertEqual(os.environ["FINAGENT_PARAPHRASE_MAX_SUBQUERIES"], "1")
+            self.assertNotIn("FINAGENT_PARAPHRASE_MAX_HISTORY_TURNS", os.environ)
+        self.assertNotIn("FINAGENT_PARAPHRASE_MAX_SUBQUERIES", os.environ)
+        self.assertEqual(os.environ["FINAGENT_PARAPHRASE_MAX_HISTORY_TURNS"], "2")
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
@@ -848,6 +1199,59 @@ class RunExperimentScriptTest(unittest.TestCase):
             self.main("--official", "--resume")
         self.assertIn("manifest differs", self.stderr)
         self.assertIn("code", self.stderr)
+
+    def test_planner_settings_are_resolved_once_and_shared(self):
+        with planner_env(max_subqueries="3"):
+            _, _, opener = self.main()
+        settings = opener.call_args.kwargs["paraphrase_settings"]
+        self.assertEqual(settings, ParaphraseSettings(max_subqueries=3))
+        self.assertEqual(self.sidecar()["paraphrase"], settings.model_dump())
+        self.assertEqual(self.sidecar()["manifest_version"], MANIFEST_VERSION)
+        # The runner is bound to the manifest written next to the output.
+        self.assertEqual(opener.call_args.kwargs["manifest"], self.sidecar())
+        self.assertEqual(opener.call_args.kwargs["manifest_id"], manifest_id(self.sidecar()))
+
+    def test_resume_refuses_changed_planner_settings(self):
+        with planner_env(max_subqueries="8"):
+            self.main("--limit", "1")
+        with planner_env(max_subqueries="1"), self.assertRaises(SystemExit):
+            self.main("--resume")
+        self.assertIn("manifest differs in ['paraphrase']", self.stderr)
+        self.assertEqual([r["id"] for r in self.records()], [1])
+
+    def test_resume_accepts_identical_planner_settings(self):
+        with planner_env(max_subqueries="8"):
+            self.main("--limit", "1")
+        with planner_env():  # unset: the default, 8, is the same effective setting
+            _, runner, _ = self.main("--resume")
+        self.assertEqual([c[0] for c in runner.calls], [2])
+        self.assertEqual([r["id"] for r in self.records()], [1, 2])
+
+    def test_resume_refuses_a_legacy_manifest(self):
+        with planner_env():
+            self.main("--limit", "1")
+        legacy = dict(self.sidecar(), manifest_version=2)
+        del legacy["paraphrase"]  # version 2 did not record the planner settings
+        (self.tmp / "out.jsonl.manifest.json").write_text(json.dumps(legacy), encoding="utf-8")
+        self.out.write_text(json.dumps({"id": 1, "status": "answered", "reason": None,
+                                        "manifest_id": manifest_id(legacy)}) + "\n", encoding="utf-8")
+        before = self.out.read_bytes()
+        with planner_env(), self.assertRaises(SystemExit) as caught:
+            self.main("--resume")
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("manifest version 2", self.stderr)
+        self.assertIn("planner settings", self.stderr)
+        self.assertEqual(self.out.read_bytes(), before)
+
+    def test_invalid_planner_environment_is_refused_before_any_output(self):
+        for value in ("abc", "0"):
+            with self.subTest(value=value):
+                with planner_env(max_subqueries=value), self.assertRaises(SystemExit) as caught:
+                    self.main()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("planner settings", self.stderr)
+                self.assertFalse(self.out.exists())
+                self.assertFalse((self.tmp / "out.jsonl.manifest.json").exists())
 
     def test_layer_is_loaded_once_and_shared(self):
         _, _, opener = self.main()

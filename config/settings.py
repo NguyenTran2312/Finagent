@@ -1,9 +1,10 @@
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
 
 CONFIG_PATH = Path(__file__).resolve().with_name("config.yml")
@@ -82,3 +83,24 @@ def load_paraphrase_settings(**overrides: Any) -> ParaphraseSettings:
         values["notes_fallback"] = lowered in ("true", "1")
     values.update(overrides)
     return ParaphraseSettings(**values)
+
+
+def recorded_paraphrase_settings(value: Any) -> ParaphraseSettings:
+    """Read planner settings recorded in a manifest (its ``paraphrase`` entry), strictly.
+
+    The one contract for every boundary that reads recorded settings (runtime binding and scorer).
+    The entry must be a mapping with exactly the ``ParaphraseSettings`` fields, each of its exact
+    type and within its bounds: nothing is filled from defaults, coerced (``True`` for an integer,
+    ``8.0`` for 8, ``1`` for ``True``) or ignored. Raises ``ValueError`` naming the problem.
+    """
+    if not isinstance(value, Mapping):
+        raise ValueError(f"planner settings must be a mapping, not {type(value).__name__}")
+    fields = set(ParaphraseSettings.model_fields)
+    missing, unknown = sorted(fields - set(value)), sorted(set(value) - fields, key=str)
+    if missing or unknown:
+        raise ValueError(f"planner settings must have exactly the fields {sorted(fields)}: "
+                         f"missing {missing}, unknown {unknown}")
+    try:
+        return ParaphraseSettings.model_validate(dict(value), strict=True)
+    except ValidationError as error:
+        raise ValueError(f"invalid planner settings: {error}") from error

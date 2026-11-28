@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
+from config.settings import ParaphraseSettings
 from src.agent.agent import ReasoningAgent
 from src.agent.llm import CountingLlm, LlmUnavailable
 from src.agent.types import AgentConfig
@@ -49,11 +50,14 @@ def build_agent(
     chroma_dir: Path | None,
     retriever_wrapper: Callable[[TableRetriever], TableRetriever] | None = None,
     semantic: SemanticLayer | None = None,
+    paraphrase_settings: ParaphraseSettings | None = None,
 ) -> ReasoningAgent:
     """``retriever_wrapper`` (e.g. a call counter) wraps the shared retriever for this agent only.
 
     ``semantic`` (None: the process-cached default layer) is the one layer the paraphraser and the
     agent share, so both experimental systems read identical metric, scope and period definitions.
+    ``paraphrase_settings`` is given to the paraphraser (None: it resolves them from the
+    environment itself, as before).
     """
     semantic = semantic if semantic is not None else default_layer()
     if config.default_scope not in semantic.scope_terms():
@@ -61,7 +65,7 @@ def build_agent(
     store = SqliteReportStore(db)
     tree, templates = semantic.tree, semantic.templates
     paraphraser = QueryParaphraser(lambda prompt: llm(prompt, QueryPlan), provider_errors=(LlmUnavailable,),
-                                   semantic=semantic)
+                                   semantic=semantic, settings=paraphrase_settings)
     def retriever():
         if config.retriever_mode == "none":
             return None

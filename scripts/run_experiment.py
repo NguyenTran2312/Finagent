@@ -17,10 +17,12 @@ also carries as ``semantic_fingerprint``.
 Only the ``id``, ``question`` and optional ``qa_history`` fields of each input line are read;
 any other field (e.g. a gold answer) is ignored and never reaches the system.
 
-The run's manifest (system, config, LLM parameters, git commit, question-file hash, corpus and
-index identities, retrieval parameters, model ids) is written to ``OUT_JSONL.manifest.json``
-and every record carries its ``manifest_id``. Records are appended, flushed and fsynced one by
-one. An existing non-empty OUT_JSONL is refused unless ``--resume`` is given; resuming requires
+The run's manifest (system, config, LLM parameters, planner settings, git commit, question-file
+hash, corpus and index identities, retrieval parameters, model ids) is written to
+``OUT_JSONL.manifest.json`` and every record carries its ``manifest_id``. The planner settings
+(FINAGENT_PARAPHRASE_*) are resolved once at start and given to the agent's paraphraser; a
+manifest of an older version (without them) cannot be resumed. Records are appended, flushed
+and fsynced one by one. An existing non-empty OUT_JSONL is refused unless ``--resume`` is given; resuming requires
 the same manifest and that every record carries its id, and skips ids already written. A final
 line left incomplete by an interruption is removed (reported on stderr); any other malformed
 line is an error. An exception the agent does not turn into a run is written as status
@@ -44,7 +46,9 @@ for _path in (REPO_ROOT / "src", REPO_ROOT):  # the pickled BM25 imports preproc
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+from config.settings import load_paraphrase_settings  # noqa: E402
 from src.agent.experiment import (  # noqa: E402
+    MANIFEST_VERSION,
     SYSTEMS,
     Pricing,
     clean_tree_problems,
@@ -198,10 +202,14 @@ def main(argv: list[str] | None = None) -> int:
     pricing = (None if args.input_price_per_mtok is None
                else Pricing(args.input_price_per_mtok, args.output_price_per_mtok))
     layer = default_layer()  # one instance for the manifest and the agent (spec 5.8)
+    try:  # resolved once: the manifest records exactly what the paraphraser is given
+        planner = load_paraphrase_settings()
+    except ValueError as error:  # pydantic's ValidationError is a ValueError
+        parser.error(f"invalid planner settings (FINAGENT_PARAPHRASE_*): {error}")
     manifest = run_manifest(args.system, model=args.model, temperature=args.temperature, seed=args.seed,
                             pricing=pricing, questions=args.questions, db=args.db,
                             bm25_dir=args.bm25_dir, chroma_dir=args.chroma_dir, repo_root=REPO_ROOT,
-                            semantic=layer, official=args.official)
+                            semantic=layer, official=args.official, paraphrase_settings=planner)
     run_id = manifest_id(manifest)
     sidecar = manifest_path(args.out)
 
@@ -211,7 +219,13 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{args.out} is not empty; pass --resume to continue it")
         if not sidecar.is_file():
             parser.error(f"cannot resume: {sidecar} is missing")
-        differences = _manifest_differences(json.loads(sidecar.read_text(encoding="utf-8")), manifest)
+        saved = json.loads(sidecar.read_text(encoding="utf-8"))
+        saved_version = saved.get("manifest_version") if isinstance(saved, dict) else None
+        if saved_version != MANIFEST_VERSION:
+            parser.error(f"cannot resume: {sidecar} has manifest version {saved_version}, this runner "
+                         f"writes version {MANIFEST_VERSION} (it also records the planner settings); "
+                         "write to a new --out instead")
+        differences = _manifest_differences(saved, manifest)
         if differences:
             parser.error(f"cannot resume: the run manifest differs in {differences}; "
                          "write to a new --out instead")
@@ -233,7 +247,8 @@ def main(argv: list[str] | None = None) -> int:
 
     runner = open_runner(args.system, db=args.db, bm25_dir=args.bm25_dir, chroma_dir=args.chroma_dir,
                          model=args.model, temperature=args.temperature, seed=args.seed,
-                         pricing=pricing, manifest_id=run_id, semantic=layer)
+                         pricing=pricing, manifest=manifest, manifest_id=run_id, semantic=layer,
+                         paraphrase_settings=planner)
     print(f"{args.system}: {len(questions)} questions ({len(done)} already done) → {args.out} "
           f"[manifest {run_id[:12]}]")
     counts: dict[str, int] = {}

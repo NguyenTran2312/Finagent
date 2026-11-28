@@ -255,7 +255,18 @@ def run_record(run: AgentRun, *, question_id, question: str, system: str, config
 
 
 # --- manifest -------------------------------------------------------------------------------
-MANIFEST_VERSION = 2
+# 3: adds ``paraphrase``, the planner settings the runtime paraphraser uses. A version-2 manifest
+# lacks them, so it cannot vouch for the planner of the run it describes.
+MANIFEST_VERSION = 3
+
+
+def _planner_settings(settings):
+    """``settings`` itself, or the planner settings resolved now (defaults < environment)."""
+    if settings is not None:
+        return settings
+    from config.settings import load_paraphrase_settings
+
+    return load_paraphrase_settings()
 
 
 def _sha256(path: Path) -> str:
@@ -308,12 +319,15 @@ def _file_identity(path: Path) -> dict[str, object]:
 def run_manifest(system: str, *, model: str, temperature: float | None, seed: int | None,
                  pricing: Pricing | None, questions: Path, db: Path, bm25_dir: Path,
                  chroma_dir: Path, repo_root: Path, bm25_name: str = "bm25-table",
-                 semantic=None, official: bool = False) -> dict[str, object]:
+                 semantic=None, official: bool = False,
+                 paraphrase_settings=None) -> dict[str, object]:
     """Everything a run's records depend on. Large files (corpus, BM25 pickle) are identified by
     size and mtime, not hashed; the question file and the BM25 manifest are hashed.
 
     ``semantic`` is the SemanticLayer the agent uses (None: the process-cached default);
-    ``official`` marks a clean-tree benchmark run.
+    ``official`` marks a clean-tree benchmark run. ``paraphrase_settings`` is the
+    ParaphraseSettings the agent's paraphraser uses (None: resolved now from the environment);
+    pass the manifest to ``open_runner(manifest=...)``, which gives the paraphraser exactly these.
     """
     import inspect
 
@@ -325,6 +339,7 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
     from src.semantic.layer import SEMANTIC_FINGERPRINT_VERSION
 
     semantic = semantic if semantic is not None else default_layer()
+    planner = _planner_settings(paraphrase_settings)
     defaults = inspect.signature(open_table_retriever).parameters
     bm25_manifest = bm25_dir / f"{bm25_name}.json"
     return {
@@ -338,6 +353,7 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
         "code": {**_git_state(repo_root), "official": official},
         "semantic": {"fingerprint": semantic.fingerprint, "version": SEMANTIC_FINGERPRINT_VERSION,
                      "vocabulary_chars": len(vocabulary_block(semantic))},
+        "paraphrase": planner.model_dump(),
         "dataset": {"path": str(questions.resolve()), "sha256": _sha256(questions)},
         "corpus": _file_identity(db),
         "bm25": {"name": bm25_name,
@@ -350,9 +366,79 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
     }
 
 
+def _canonical(value: object) -> str:
+    """Canonical JSON: the form ids are hashed over, and the one recorded values are compared in
+    (Python equality would take ``True`` for 1 and ``0.0`` for 0)."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def manifest_id(manifest: Mapping[str, object]) -> str:
-    canonical = json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return hashlib.sha256(_canonical(manifest).encode("utf-8")).hexdigest()
+
+
+_OMITTED = object()  # an open_runner sampling argument not passed (None is an explicit "unset")
+
+
+def _bind_to_manifest(manifest, *, system: str, config: AgentConfig, model: str, semantic,
+                      settings, given_id: str | None, temperature=_OMITTED, seed=_OMITTED):
+    """``(planner settings, manifest id, temperature, seed)`` for a ``system`` runner bound to
+    ``manifest``.
+
+    The manifest must describe this runner: its system, its config (``experiment_config(system)``),
+    its model and its semantic fingerprint, compared as canonical JSON. ``temperature`` and ``seed``
+    are the manifest's ``llm`` values (which must be recorded, possibly null); one passed explicitly,
+    None included, must equal the recorded value as canonical JSON. Its planner settings must
+    meet ``recorded_paraphrase_settings``; they are the paraphraser's, so a bound runner never reads
+    the environment (``settings``, when given, must be ParaphraseSettings equal to them in value and
+    type). ``given_id``, when given, must be the manifest's id. Raises ValueError otherwise.
+    """
+    from config.settings import ParaphraseSettings, recorded_paraphrase_settings
+
+    if not isinstance(manifest, Mapping):
+        raise ValueError("manifest must be the run manifest mapping")
+    try:
+        computed = manifest_id(manifest)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"the manifest is not JSON data: {error}") from None
+    version = manifest.get("manifest_version")
+    if type(version) is not int or version != MANIFEST_VERSION:
+        raise ValueError(f"manifest version {version!r} cannot bind a runner: version {MANIFEST_VERSION} "
+                         "manifests record the planner settings")
+    llm = manifest.get("llm")
+    entry = manifest.get("semantic")
+    for name, recorded, actual in (
+            ("system", manifest.get("system"), system),
+            ("config", manifest.get("config"), dataclasses.asdict(config)),
+            ("model", llm.get("model") if isinstance(llm, Mapping) else None, model),
+            ("semantic fingerprint", entry.get("fingerprint") if isinstance(entry, Mapping) else None,
+             semantic.fingerprint)):
+        if _canonical(recorded) != _canonical(actual):
+            raise ValueError(f"the manifest's {name} {recorded!r} is not this runner's {actual!r}")
+    sampling = {}
+    for name, given in (("temperature", temperature), ("seed", seed)):
+        if not isinstance(llm, Mapping) or name not in llm:
+            raise ValueError(f"the manifest records no {name} ('llm.{name}')")
+        if given is not _OMITTED and _canonical(given) != _canonical(llm[name]):
+            raise ValueError(f"{name} {given!r} contradicts the manifest's {llm[name]!r}")
+        sampling[name] = llm[name]
+    try:
+        planner = recorded_paraphrase_settings(manifest.get("paraphrase"))
+    except ValueError as error:
+        raise ValueError(f"the manifest cannot vouch for its planner: {error}") from None
+    if settings is not None:
+        try:
+            if not isinstance(settings, ParaphraseSettings):
+                raise ValueError(f"must be ParaphraseSettings, not {type(settings).__name__}")
+            given = recorded_paraphrase_settings(settings.model_dump())
+        except ValueError as error:
+            raise ValueError(f"the given planner settings are invalid: {error}") from None
+        if _canonical(given.model_dump()) != _canonical(planner.model_dump()):
+            raise ValueError(f"planner settings {given.model_dump()} differ from the manifest's "
+                             f"{planner.model_dump()}")
+    if given_id is not None and given_id != computed:
+        raise ValueError(f"manifest_id {given_id!r} is not the given manifest's id {computed}")
+    planner = settings if settings is not None else planner
+    return planner, computed, sampling["temperature"], sampling["seed"]
 
 
 # --- runner ---------------------------------------------------------------------------------
@@ -422,14 +508,41 @@ def _tokens_by_stage(before: Mapping[str, Sequence[int]],
 
 
 def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | None,
-                model: str = DEFAULT_MODEL, temperature: float | None = None, seed: int | None = None,
+                model: str = DEFAULT_MODEL, temperature: float | None = _OMITTED,
+                seed: int | None = _OMITTED,
                 pricing: Pricing | None = None, manifest_id: str | None = None,
                 llm: StructuredLlm | None = None, build: Callable | None = None,
-                semantic=None) -> ExperimentRunner:
+                semantic=None, paraphrase_settings=None,
+                manifest: Mapping[str, object] | None = None) -> ExperimentRunner:
     """Open the real components for ``system``. ``llm`` replaces the OpenAI client (no token
     usage is then reported); ``build`` replaces ``build_agent`` (tests). ``semantic`` is the one
-    SemanticLayer shared with the agent and recorded in every record (None: the default)."""
+    SemanticLayer shared with the agent and recorded in every record (None: the default).
+
+    Provenance-bound (``manifest`` given, as run_experiment.py does): the manifest must describe
+    this runner (system, config, model, semantic fingerprint), the records carry its id, the
+    paraphraser gets its planner settings and the LLM client its temperature and seed (when those
+    arguments are omitted; given ones, None included, must equal the manifest's); any
+    contradiction, including a ``paraphrase_settings`` or ``manifest_id`` that disagrees, or a
+    manifest without valid planner settings, is a ValueError raised before the LLM client or the
+    agent is built. A ``manifest_id`` without its ``manifest`` is refused. Standalone (neither
+    given, exploratory use): ``paraphrase_settings`` or, if None, the settings resolved now from
+    the environment, and an omitted ``temperature`` or ``seed`` is None (provider default). Either
+    way the paraphraser never re-reads the environment later."""
     config = experiment_config(system)
+    if semantic is None:
+        from src.semantic import default_layer
+
+        semantic = default_layer()
+    if manifest is not None:
+        paraphrase_settings, manifest_id, temperature, seed = _bind_to_manifest(
+            manifest, system=system, config=config, model=model, semantic=semantic,
+            settings=paraphrase_settings, given_id=manifest_id, temperature=temperature, seed=seed)
+    elif manifest_id is not None:
+        raise ValueError("manifest_id binds the runner to a run manifest: pass that manifest too")
+    else:
+        paraphrase_settings = _planner_settings(paraphrase_settings)
+        temperature = None if temperature is _OMITTED else temperature
+        seed = None if seed is _OMITTED else seed
     if config.retriever_mode in ("hybrid", "hybrid_rerank") and chroma_dir is None:
         raise ValueError(f"{config.retriever_mode} retrieval needs a Chroma index directory")
     usage = None
@@ -440,13 +553,9 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
         llm = openai_llm(model, callbacks=[usage], temperature=temperature, seed=seed)
     if build is None:
         from src.agent.factory import build_agent as build
-    if semantic is None:
-        from src.semantic import default_layer
-
-        semantic = default_layer()
     stages, retrieval = StageCounter(llm, usage), RetrievalCounter()
     agent = build(config, llm=CountingLlm(stages), db=db, bm25_dir=bm25_dir, chroma_dir=chroma_dir,
-                  retriever_wrapper=retrieval, semantic=semantic)
+                  retriever_wrapper=retrieval, semantic=semantic, paraphrase_settings=paraphrase_settings)
     return ExperimentRunner(system, agent, config=config, model=model, stages=stages,
                             retrieval=retrieval, usage=usage, pricing=pricing, manifest_id=manifest_id,
                             semantic_fingerprint=semantic.fingerprint)

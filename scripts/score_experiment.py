@@ -29,7 +29,15 @@ operands or evidence groups, all table evidence, one document), ``cross_document
 Runs: each file holds one system's records of one manifest, without duplicate ids, whose
 questions equal the gold questions; it must cover every gold id unless ``--allow-partial``.
 Several runs of the same system give the consistency metrics; the first run of each of two
-systems gives the paired comparison (exact McNemar test). Outputs (with --out-dir):
+systems gives the paired comparison (exact McNemar test). A manifest sidecar must be of a
+supported version (1–3); version 3 records the planner settings, which must meet the runner's
+contract (``config.settings.recorded_paraphrase_settings``: exactly its fields, exact types, within
+bounds), and the run's system, model and config. Every record's ``system``, ``model`` and ``config``
+must equal its manifest's (as canonical JSON, so ``False`` is not 0), required in version 3 and
+checked when recorded in versions 1–2. Two or more runs (a controlled
+comparison) must share one manifest version; version-3 runs must have identical planner settings;
+runs without planner provenance (versions 1–2, or no sidecar) compare only as exploratory runs,
+never official ones. A single historical run is scored as before. Outputs (with --out-dir):
 ``scores.jsonl`` (one row per question and run) and ``summary.json``; Markdown is printed.
 """
 
@@ -43,10 +51,16 @@ import sqlite3
 import statistics
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from config.settings import recorded_paraphrase_settings  # noqa: E402  the runner's planner contract
 
 # gold answer_unit -> (kind, dimension, scale): value in the gold unit = base value / scale.
 # Ratios: the system stores 21.34 % (and 21.34 percentage points) as the ratio 0.2134.
@@ -313,6 +327,10 @@ def load_gold(path: Path) -> dict[str, dict]:
 
 
 NOT_RECORDED = "semantic identity not recorded"
+# Manifest versions written by run_experiment.py. Version 3 is the first that records the planner
+# settings (``paraphrase``); runs of versions 1 and 2 are historical.
+SUPPORTED_MANIFEST_VERSIONS = (1, 2, 3)
+PLANNER_MANIFEST_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -321,38 +339,83 @@ class RunIdentity:
     fingerprint: str | None
     official: bool
     commit: str | None
+    manifest_version: int | None = None  # None: the run has no manifest sidecar
+    paraphrase: dict | None = field(default=None, hash=False)  # planner settings (version 3)
+
+
+def _canonical(value) -> str:
+    """Canonical JSON (src/agent/experiment.py): what ids hash and recorded values compare as;
+    Python equality would take ``True`` for 1 and ``0.0`` for 0."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def _manifest_id(manifest) -> str:
-    """The runner's ``manifest_id`` formula (src/agent/experiment.py), kept here to stay stdlib-only."""
-    canonical = json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    """The runner's ``manifest_id`` formula (src/agent/experiment.py), kept here so the scorer
+    does not import the agent."""
+    return hashlib.sha256(_canonical(manifest).encode("utf-8")).hexdigest()
 
 
-def _sidecar(path: Path, record_manifest_id, fingerprint: str | None) -> tuple[bool, str | None]:
-    """``(official, commit)`` from the run's manifest sidecar; ``(False, None)`` when there is none.
+def _manifest_identity(manifest: dict) -> dict:
+    """The record fields the manifest vouches for (``system``, ``model``, ``config``), as far as
+    it records them."""
+    identity = {name: manifest[name] for name in ("system", "config") if name in manifest}
+    llm = manifest.get("llm")
+    if isinstance(llm, dict) and "model" in llm:
+        identity["model"] = llm["model"]
+    return identity
 
-    The sidecar must be the manifest of these records (same manifest id, same semantic fingerprint);
-    otherwise the run is refused, never downgraded.
+
+def _sidecar(path: Path, records: list[dict], record_manifest_id,
+             fingerprint: str | None) -> tuple[bool, str | None, int | None, dict | None]:
+    """``(official, commit, manifest_version, planner settings)`` from the run's manifest sidecar;
+    ``(False, None, None, None)`` when there is none.
+
+    The sidecar must be the manifest of these records (same manifest id, same semantic fingerprint),
+    of a supported version; a version-3 manifest must record valid planner settings and the run's
+    system, model and config; and no record may contradict the system, model or config its manifest
+    records. Otherwise the run is refused, never downgraded.
     """
     sidecar = path.with_name(path.name + ".manifest.json")
     if not sidecar.is_file():
-        return False, None
+        return False, None, None, None
     try:
         manifest = json.loads(sidecar.read_text(encoding="utf-8"))
         computed = _manifest_id(manifest)
         recorded = (manifest.get("semantic") or {}).get("fingerprint")
         code = manifest.get("code") or {}
         official, commit = code.get("official") is True, code.get("commit")
+        version, planner = manifest.get("manifest_version"), manifest.get("paraphrase")
     except (OSError, ValueError, AttributeError):
         raise ValueError(f"{sidecar}: unreadable manifest") from None
+    if type(version) is not int or version not in SUPPORTED_MANIFEST_VERSIONS:
+        raise SystemExit(f"{sidecar}: unsupported manifest version {version!r} "
+                         f"(supported: {', '.join(map(str, SUPPORTED_MANIFEST_VERSIONS))})")
+    if version >= PLANNER_MANIFEST_VERSION:
+        try:
+            planner = recorded_paraphrase_settings(planner).model_dump()
+        except ValueError as error:
+            raise SystemExit(f"{sidecar}: a version-{version} manifest must record valid planner settings "
+                             f"('paraphrase'): {error}") from None
+    else:
+        planner = None  # historical versions did not record them
     if computed != record_manifest_id:
         raise SystemExit(f"{sidecar}: manifest id {computed} differs from the records' manifest id "
                          f"{record_manifest_id}")
     if recorded != fingerprint:
         raise SystemExit(f"{sidecar}: semantic fingerprint {recorded} differs from the records' "
                          f"fingerprint {fingerprint}")
-    return official, commit if isinstance(commit, str) else None
+    identity = _manifest_identity(manifest)
+    if version >= PLANNER_MANIFEST_VERSION:
+        missing = [name for name in ("system", "model", "config") if name not in identity]
+        if missing:
+            raise SystemExit(f"{sidecar}: a version-{version} manifest must record the run's "
+                             f"{', '.join(missing)}")
+    for record in records:
+        for name, expected in identity.items():
+            if _canonical(record.get(name)) != _canonical(expected):
+                raise SystemExit(f"{path}: record {record.get('id')!r} {name} {record.get(name)!r} "
+                                 f"contradicts its manifest ({sidecar}): {expected!r}")
+    return official, commit if isinstance(commit, str) else None, version, planner
 
 
 def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict], RunIdentity]:
@@ -370,8 +433,8 @@ def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict], R
         raise SystemExit(f"{path}: records carry several semantic fingerprints "
                          f"{sorted(map(str, fingerprints))}")
     fingerprint = fingerprints.pop()
-    official, commit = _sidecar(path, next(iter(manifests)), fingerprint)
-    identity = RunIdentity(path, fingerprint, official, commit)
+    official, commit, version, planner = _sidecar(path, records, next(iter(manifests)), fingerprint)
+    identity = RunIdentity(path, fingerprint, official, commit, version, planner)
     by_id: dict[str, dict] = {}
     for record in records:
         key = str(record["id"])
@@ -399,6 +462,36 @@ def check_fingerprints(identities: list[RunIdentity]) -> str | None:
             raise SystemExit(f"semantic fingerprints differ: {first.fingerprint} ({first.path}) vs "
                              f"{other.fingerprint} ({other.path})")
     return None
+
+
+def check_comparability(identities: list[RunIdentity]) -> None:
+    """Refuse a controlled comparison (two or more runs: paired or consistency) whose runs cannot
+    be shown to share one planner: they must share one manifest version; version-3 runs must
+    record identical planner settings; and runs without planner provenance (historical versions,
+    or no manifest) may be compared only as exploratory runs, never official ones."""
+    if len(identities) < 2:
+        return
+    versions = {i.manifest_version for i in identities}
+    if len(versions) > 1:
+        listed = ", ".join(f"{i.path}: {i.manifest_version if i.manifest_version is not None else 'no manifest'}"
+                           for i in identities)
+        raise SystemExit(f"manifest versions differ ({listed}); runs of different manifest versions "
+                         "cannot be compared")
+    if versions.pop() == PLANNER_MANIFEST_VERSION:
+        first = identities[0]
+        for other in identities[1:]:
+            if _canonical(other.paraphrase) != _canonical(first.paraphrase):
+                raise SystemExit(f"planner settings differ: {first.paraphrase} ({first.path}) vs "
+                                 f"{other.paraphrase} ({other.path}); runs of different planners cannot "
+                                 "be compared")
+        return
+    official = [i for i in identities if i.official]
+    if official:
+        raise SystemExit(f"official runs without recorded planner settings "
+                         f"({', '.join(f'{i.path}: version {i.manifest_version}' for i in official)}) "
+                         f"cannot form a controlled comparison; an official comparison needs manifest "
+                         f"version {PLANNER_MANIFEST_VERSION} runs (planner settings recorded). Score "
+                         "each historical run on its own")
 
 
 def run_label(identities: list[RunIdentity]) -> Literal["official", "exploratory"]:
@@ -646,7 +739,9 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
     if identities:
         lines += ["## Runs"]
         lines += [f"- {n}: official={str(i.official).lower()}, commit={i.commit or '-'}, "
-                  f"fingerprint={(i.fingerprint or '-')[:12]}" for n, i in identities.items()]
+                  f"fingerprint={(i.fingerprint or '-')[:12]}, "
+                  f"manifest_version={i.manifest_version if i.manifest_version is not None else '-'}"
+                  for n, i in identities.items()]
         if note:
             lines.append(f"- Note: {note}")
         lines.append("")
@@ -715,6 +810,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     note = check_fingerprints([identity for _, _, identity in runs])
+    check_comparability([identity for _, _, identity in runs])
     systems = list(dict.fromkeys(system for system, _, _ in runs))
     if len(systems) > 2:
         parser.error(f"runs of more than two systems: {systems}")
@@ -763,7 +859,8 @@ def main(argv: list[str] | None = None) -> int:
                    "systems": summaries, "by_question_type": types,
                    "by_gold_review_status": {label: by_review_status(rows[label]) for label in labels},
                    "consistency": consistencies, "paired": comparison, "paired_by_question_type": comparison_types,
-                   "identity": {label: {"official": i.official, "commit": i.commit, "fingerprint": i.fingerprint}
+                   "identity": {label: {"official": i.official, "commit": i.commit, "fingerprint": i.fingerprint,
+                                        "manifest_version": i.manifest_version, "paraphrase": i.paraphrase}
                                 for label, i in identities.items()},
                    "semantic_note": note,
                    "consistency_label": consistency_labels, "paired_label": paired_label}

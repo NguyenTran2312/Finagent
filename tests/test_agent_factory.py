@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 import src.agent
+from config.settings import ParaphraseSettings
 from src.agent.agent import ReasoningAgent
 from src.agent.factory import build_agent, reset_retriever_cache
 from src.agent.llm import CountingLlm
@@ -15,7 +16,7 @@ from src.agent.experiment import experiment_config
 from src.agent.types import AgentConfig
 from src.extraction.extractor import LeafExtractor
 from src.semantic import default_layer
-from tests.agent_fixtures import ScriptedLlm
+from tests.agent_fixtures import ScriptedLlm, planner_env
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -76,6 +77,18 @@ class AgentFactoryTests(unittest.TestCase):
         default_agent = build_agent(AgentConfig(retriever_mode="none"), llm=CountingLlm(ScriptedLlm()),
                                     db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=None)
         self.assertIs(default_agent._semantic, layer)
+
+    def test_build_agent_passes_the_given_planner_settings_to_the_paraphraser(self):
+        settings = ParaphraseSettings(max_subqueries=2)
+        with planner_env(max_subqueries="5"):
+            given = build_agent(AgentConfig(retriever_mode="none"), llm=CountingLlm(ScriptedLlm()),
+                                db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=None,
+                                paraphrase_settings=settings)
+            default = build_agent(AgentConfig(retriever_mode="none"), llm=CountingLlm(ScriptedLlm()),
+                                  db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=None)
+        self.assertIs(given._paraphraser._settings, settings)
+        # Without settings the paraphraser resolves them itself, as before.
+        self.assertEqual(default._paraphraser._settings.max_subqueries, 5)
 
     def test_build_agent_rejects_unknown_default_scope(self):
         with self.assertRaises(ValueError):
