@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import sys
 import shutil
 import sqlite3
 import tempfile
@@ -18,6 +19,7 @@ from src.calculation import Answer, Dimension, FactSource, Quantity
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("score_experiment", PROJECT_ROOT / "scripts" / "score_experiment.py")
 score = importlib.util.module_from_spec(_spec)
+sys.modules["score_experiment"] = score  # @dataclass resolves its module by name
 _spec.loader.exec_module(score)
 
 ISCLOSE = {"mode": "math_isclose", "relative_tolerance": "1e-9", "absolute_tolerance": "1e-8"}
@@ -55,13 +57,18 @@ def ratio(value, unit="percent"):
 
 def record(gid=1, answer=None, status="answered", reason=None, docs=("VJC_2018_separate",),
            system="advanced_rag", manifest="m1", question=None, llm_calls=2, sources=None, retrieval=(),
-           seconds=1.5):
-    return {"id": gid, "system": system, "manifest_id": manifest, "question": question or f"Câu {gid}?",
+           seconds=1.5, fingerprint=None, tokens_by_stage=None):
+    rec = {"id": gid, "system": system, "manifest_id": manifest, "question": question or f"Câu {gid}?",
             "status": status, "reason": reason, "answer": answer,
             "sources": sources if sources is not None else [{"doc_id": d} for d in docs],
             "retrieval": [{"ranked": list(r)} for r in retrieval],
             "telemetry": {"seconds": seconds, "llm_calls": llm_calls, "retrieval_calls": 3,
                           "tokens": {"total": 100, "complete": True, "estimated_cost_usd": "0.01"}}}
+    if fingerprint is not None:
+        rec["semantic_fingerprint"] = fingerprint
+    if tokens_by_stage is not None:
+        rec["telemetry"]["tokens_by_stage"] = tokens_by_stage
+    return rec
 
 
 class UnitAndComparisonTest(unittest.TestCase):
@@ -316,7 +323,8 @@ class LoadAndMainTest(unittest.TestCase):
                 score.load_run(self.write(f"{name}.jsonl", rows), golds)
 
     def test_load_run_keeps_only_gold_ids(self):
-        system, records = score.load_run(self.write("r.jsonl", [record(1), record(9)]), score.load_gold(self.gold))
+        system, records, _identity = score.load_run(self.write("r.jsonl", [record(1), record(9)]),
+                                                    score.load_gold(self.gold))
         self.assertEqual((system, list(records)), ("advanced_rag", ["1"]))
 
     def test_load_gold_rejects_unknown_units(self):
@@ -383,6 +391,142 @@ class LoadAndMainTest(unittest.TestCase):
         code, _, err = self.main("--gold", self.gold, "--run", run, "--db", self.tmp / "none.sqlite3")
         self.assertEqual(code, 2)
         self.assertIn("database not found", err)
+
+
+def stage(calls=1, inp=10, out=2, complete=True):
+    return {"calls": calls, "input_tokens": inp, "output_tokens": out, "complete": complete}
+
+
+def summary_row(planner=None, **extra):
+    row = {"id": 1, "answerable": True, "answered": True, "verdict": "correct", "relative_error": "0",
+           "faithful": None, "citation_correct": None, "citation_page_precision": None, "doc_hit": None,
+           "doc_recall": None, "relevant": True, "reason": None, "status": "answered", "seconds": 1.0,
+           "total_tokens": 100, "cost_usd": None, "llm_calls": 2, "retrieval_calls": 1, "correct": True,
+           "question_types": [], "review_status": None,
+           **{f"recall@{k}": None for k in score.K_VALUES}, **{f"precision@{k}": None for k in score.K_VALUES}}
+    if planner is not None:
+        row["tokens_by_stage"] = {"QueryPlan": planner}
+    return row | extra
+
+
+class FingerprintAndTokensTest(unittest.TestCase):
+    setUp, write, main = LoadAndMainTest.setUp, LoadAndMainTest.write, LoadAndMainTest.main
+
+    def sidecar(self, run, official=True, commit="c" * 40, fingerprint="f" * 64):
+        manifest = {"code": {"commit": commit, "dirty": False, "untracked": False, "official": official},
+                    "semantic": {"fingerprint": fingerprint, "version": 1, "vocabulary_chars": 1}}
+        run.with_name(run.name + ".manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def two_records(self, **kw):
+        return [record(1, answer=money(208253201298), **kw), record(2, answer=ratio("0.2134"), **kw)]
+
+    def test_refuses_mismatched_fingerprints_across_systems(self):
+        a = self.write("adv.jsonl", self.two_records(fingerprint="aaaa1111"))
+        b = self.write("agt.jsonl", self.two_records(fingerprint="bbbb2222", system="agentic_rag", manifest="m9"))
+        code, out, err = self.main("--gold", self.gold, "--run", a, "--run", b)
+        for text in ("aaaa1111", "bbbb2222", "adv.jsonl", "agt.jsonl"):
+            self.assertIn(text, str(code))
+        self.assertEqual(out, "")
+
+    def test_refuses_mismatched_fingerprints_across_repeats(self):
+        a = self.write("r1.jsonl", self.two_records(fingerprint="aaaa1111"))
+        b = self.write("r2.jsonl", self.two_records(fingerprint="bbbb2222", manifest="m2"))
+        code, out, _ = self.main("--gold", self.gold, "--run", a, "--run", b)
+        for text in ("aaaa1111", "bbbb2222", "r1.jsonl", "r2.jsonl"):
+            self.assertIn(text, str(code))
+
+    def test_refuses_mixed_legacy_and_fingerprinted(self):
+        a = self.write("r1.jsonl", self.two_records(fingerprint="aaaa1111"))
+        b = self.write("r2.jsonl", self.two_records(manifest="m2"))
+        code, out, _ = self.main("--gold", self.gold, "--run", a, "--run", b)
+        self.assertIn("r2.jsonl", str(code))
+        self.assertEqual(out, "")
+
+    def test_accepts_two_legacy_runs_with_note(self):
+        a = self.write("r1.jsonl", self.two_records())
+        b = self.write("r2.jsonl", self.two_records(manifest="m2"))
+        code, out, err = self.main("--gold", self.gold, "--run", a, "--run", b)
+        self.assertEqual(code, 0, err)
+        self.assertIn("semantic identity not recorded", out)
+        self.assertIn("(exploratory)", out)
+
+    def test_single_file_scores_alone(self):
+        a = self.write("r1.jsonl", self.two_records(fingerprint="aaaa1111"))
+        code, out, err = self.main("--gold", self.gold, "--run", a)
+        self.assertEqual(code, 0, err)
+        self.assertIn("aaaa1111", out)
+        self.assertNotIn("semantic identity not recorded", out)
+
+    def test_mixed_fingerprint_within_file_refused(self):
+        rows = [record(1, fingerprint="aaaa1111"), record(2, fingerprint="bbbb2222")]
+        with self.assertRaises(SystemExit) as caught:
+            score.load_run(self.write("mix.jsonl", rows), score.load_gold(self.gold))
+        self.assertIn("mix.jsonl", str(caught.exception.code))
+
+    def test_load_run_reads_sidecar(self):
+        golds = score.load_gold(self.gold)
+        run = self.write("r1.jsonl", self.two_records(fingerprint="f" * 64))
+        _, _, identity = score.load_run(run, golds)
+        self.assertEqual((identity.official, identity.commit, identity.fingerprint),
+                         (False, None, "f" * 64))
+        self.sidecar(run)
+        _, _, identity = score.load_run(run, golds)
+        self.assertEqual((identity.official, identity.commit, identity.path), (True, "c" * 40, run))
+
+    def test_official_label(self):
+        I = score.RunIdentity
+        p = Path("x")
+        off = I(p, "f1", True, "c1")
+        self.assertEqual(score.run_label([off, I(p, "f1", True, "c1")]), "official")
+        self.assertEqual(score.run_label([off, I(p, "f1", False, "c1")]), "exploratory")
+        self.assertEqual(score.run_label([off, I(p, "f1", True, "c2")]), "exploratory")
+        self.assertEqual(score.run_label([I(p, None, True, "c1")]), "exploratory")
+
+    def test_official_label_in_report_and_commit_mismatch_still_scored(self):
+        a = self.write("r1.jsonl", self.two_records(fingerprint="f" * 64))
+        b = self.write("r2.jsonl", self.two_records(fingerprint="f" * 64, manifest="m2"))
+        self.sidecar(a)
+        self.sidecar(b)
+        code, out, err = self.main("--gold", self.gold, "--run", a, "--run", b)
+        self.assertEqual(code, 0, err)
+        self.assertIn("(official)", out)
+        self.assertIn("f" * 12, out)
+        self.sidecar(b, commit="d" * 40)
+        code, out, err = self.main("--gold", self.gold, "--run", a, "--run", b)
+        self.assertEqual(code, 0, err)
+        self.assertIn("(exploratory)", out)
+        self.assertNotIn("(official)", out)
+
+    def test_row_carries_tokens_by_stage(self):
+        stages = {"QueryPlan": stage()}
+        row = score.score_record(gold(1), record(1, answer=money(208253201298), tokens_by_stage=stages))
+        self.assertEqual(row["tokens_by_stage"], stages)
+        self.assertIsNone(score.score_record(gold(1), record(1, answer=money(1)))["tokens_by_stage"])
+
+    def test_planner_tokens_and_stage_aggregates(self):
+        rows = [summary_row(stage(calls=c, inp=i, out=1)) for c, i in ((1, 10), (2, 20), (1, 30))]
+        s = score.summarize(rows)
+        self.assertEqual(s["planner_input_tokens_mean"], 20)
+        self.assertEqual(s["planner_input_tokens_p50"], score.percentile([10, 20, 30], 50))
+        self.assertEqual(s["planner_input_tokens_p95"], score.percentile([10, 20, 30], 95))
+        plan = s["stages"]["QueryPlan"]
+        self.assertEqual((plan["calls"], plan["input_tokens"], plan["output_tokens"]), (4, 60, 3))
+        self.assertEqual(plan["input_tokens_per_question"], 20)
+
+    def test_incomplete_stage_is_not_counted(self):
+        s = score.summarize([summary_row(stage(inp=10)), summary_row(stage(inp=99, complete=False))])
+        self.assertEqual(s["planner_input_tokens_mean"], 10)
+        self.assertEqual(s["stages"]["QueryPlan"]["input_tokens"], 10)
+
+    def test_no_per_call_percentile_keys(self):
+        s = score.summarize([summary_row(stage())])
+        keys = [*s, *(k for v in s["stages"].values() for k in v)]
+        self.assertFalse([k for k in keys if "per_call" in k])
+
+    def test_legacy_rows_have_no_stage_tokens(self):
+        s = score.summarize([summary_row(), summary_row()])
+        self.assertIsNone(s["planner_input_tokens_mean"])
+        self.assertEqual(s["stages"], {})
 
 
 if __name__ == "__main__":
