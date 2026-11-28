@@ -62,15 +62,32 @@ def shared_fields(config: AgentConfig) -> dict[str, object]:
 # --- observers ------------------------------------------------------------------------------
 class StageCounter:
     """Structured LLM wrapper counting calls per reply schema (QueryPlan, MetricChoices,
-    PointerAnswer, SolutionDraft), failed calls included."""
+    PointerAnswer, SolutionDraft), failed calls included.
 
-    def __init__(self, inner: StructuredLlm):
+    With ``usage`` it also attributes provider-reported tokens to the schema, from TokenUsage
+    snapshots taken around each call (a runner calls the LLM sequentially). ``tokens`` maps the
+    schema to running sums ``[calls, input, output, reported, unreported, errors]``; nothing is
+    kept per call and missing usage is never estimated.
+    """
+
+    def __init__(self, inner: StructuredLlm, usage: TokenUsage | None = None):
         self._inner = inner
+        self._usage = usage
         self.counts: Counter[str] = Counter()
+        self.tokens: dict[str, list[int]] = {}
 
     def __call__(self, prompt, schema):
-        self.counts[schema.__name__] += 1
-        return self._inner(prompt, schema)
+        name = schema.__name__
+        self.counts[name] += 1
+        before = self._usage.snapshot() if self._usage is not None else None
+        try:
+            return self._inner(prompt, schema)
+        finally:
+            row = self.tokens.setdefault(name, [0] * 6)
+            row[0] += 1
+            if before is not None:
+                for index, (after_value, before_value) in enumerate(zip(self._usage.snapshot(), before), 1):
+                    row[index] += after_value - before_value
 
 
 class RetrievalCounter:
@@ -238,7 +255,7 @@ def run_record(run: AgentRun, *, question_id, question: str, system: str, config
 
 
 # --- manifest -------------------------------------------------------------------------------
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 
 
 def _sha256(path: Path) -> str:
@@ -249,16 +266,38 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _git(repo_root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True,
+                          check=True, timeout=30).stdout.strip()
+
+
 def _git_state(repo_root: Path) -> dict[str, object]:
-    """HEAD commit and whether tracked files differ from it; None values when git is unavailable."""
-    def git(*args: str) -> str:
-        return subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True,
-                              check=True, timeout=30).stdout.strip()
+    """HEAD commit, whether tracked files differ from it, and whether unignored untracked files
+    exist; None values when git is unavailable."""
     try:
-        return {"commit": git("rev-parse", "HEAD"),
-                "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
+        return {"commit": _git(repo_root, "rev-parse", "HEAD"),
+                "dirty": bool(_git(repo_root, "status", "--porcelain", "--untracked-files=no")),
+                "untracked": bool(_git(repo_root, "ls-files", "--others", "--exclude-standard"))}
     except (OSError, subprocess.SubprocessError):
-        return {"commit": None, "dirty": None}
+        return {"commit": None, "dirty": None, "untracked": None}
+
+
+def clean_tree_problems(repo_root: Path) -> list[str]:
+    """Why ``repo_root`` is not a clean tree for an official run; ``[]`` when it is.
+
+    Ignored paths (outputs/, data/databases/, data/indexes/) do not count.
+    """
+    try:
+        _git(repo_root, "rev-parse", "HEAD")
+        lines = _git(repo_root, "status", "--porcelain", "--untracked-files=all").splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return ["git unavailable"]
+    problems = []
+    if any(not line.startswith("??") for line in lines):
+        problems.append("tracked changes")
+    if any(line.startswith("??") for line in lines):
+        problems.append("untracked files")
+    return problems
 
 
 def _file_identity(path: Path) -> dict[str, object]:
@@ -268,15 +307,24 @@ def _file_identity(path: Path) -> dict[str, object]:
 
 def run_manifest(system: str, *, model: str, temperature: float | None, seed: int | None,
                  pricing: Pricing | None, questions: Path, db: Path, bm25_dir: Path,
-                 chroma_dir: Path, repo_root: Path, bm25_name: str = "bm25-table") -> dict[str, object]:
+                 chroma_dir: Path, repo_root: Path, bm25_name: str = "bm25-table",
+                 semantic=None, official: bool = False) -> dict[str, object]:
     """Everything a run's records depend on. Large files (corpus, BM25 pickle) are identified by
-    size and mtime, not hashed; the question file and the BM25 manifest are hashed."""
+    size and mtime, not hashed; the question file and the BM25 manifest are hashed.
+
+    ``semantic`` is the SemanticLayer the agent uses (None: the process-cached default);
+    ``official`` marks a clean-tree benchmark run.
+    """
     import inspect
 
     from config.settings import DENSE_MODEL_NAME, RERANK_MODEL_NAME, RRF_CONSTANT
     from src.agent.llm import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT
+    from src.query_paraphrase.prompts import vocabulary_block
     from src.retrieval.table_retriever import open_table_retriever  # import-light module
+    from src.semantic import default_layer
+    from src.semantic.layer import SEMANTIC_FINGERPRINT_VERSION
 
+    semantic = semantic if semantic is not None else default_layer()
     defaults = inspect.signature(open_table_retriever).parameters
     bm25_manifest = bm25_dir / f"{bm25_name}.json"
     return {
@@ -287,7 +335,9 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
                 "max_retries": DEFAULT_MAX_RETRIES, "temperature": temperature, "seed": seed},
         "pricing": None if pricing is None else {"input_per_mtok": str(pricing.input_per_mtok),
                                                  "output_per_mtok": str(pricing.output_per_mtok)},
-        "code": _git_state(repo_root),
+        "code": {**_git_state(repo_root), "official": official},
+        "semantic": {"fingerprint": semantic.fingerprint, "version": SEMANTIC_FINGERPRINT_VERSION,
+                     "vocabulary_chars": len(vocabulary_block(semantic))},
         "dataset": {"path": str(questions.resolve()), "sha256": _sha256(questions)},
         "corpus": _file_identity(db),
         "bm25": {"name": bm25_name,
@@ -315,13 +365,15 @@ class ExperimentRunner:
 
     def __init__(self, system: str, agent, *, config: AgentConfig, model: str, stages: StageCounter,
                  retrieval: RetrievalCounter, usage: TokenUsage | None, pricing: Pricing | None = None,
-                 manifest_id: str | None = None):
+                 manifest_id: str | None = None, semantic_fingerprint: str | None = None):
         self.system, self.config, self.model, self.manifest_id = system, config, model, manifest_id
+        self.semantic_fingerprint = semantic_fingerprint
         self._agent, self._stages, self._retrieval = agent, stages, retrieval
         self._usage, self._pricing = usage, pricing
 
     def run(self, question_id, question: str, qa_history=()) -> dict[str, object]:
         stages_before, retrieval_before = Counter(self._stages.counts), self._retrieval.calls
+        tokens_before = {name: list(row) for name, row in self._stages.tokens.items()}
         log_before = len(self._retrieval.log)
         usage_before = self._usage.snapshot() if self._usage is not None else None
         started = time.perf_counter()
@@ -337,6 +389,8 @@ class ExperimentRunner:
         retrieval = self._retrieval.log[log_before:]
         tokens = (None if self._usage is None
                   else token_record(usage_before, self._usage.snapshot(), self._pricing))
+        by_stage = (None if self._usage is None
+                    else _tokens_by_stage(tokens_before, self._stages.tokens))
         if run is None:
             record = error_record(question_id=question_id, question=question, system=self.system,
                                   config=self.config, model=self.model, error=failure, seconds=seconds)
@@ -347,16 +401,34 @@ class ExperimentRunner:
             record = run_record(run, question_id=question_id, question=question, system=self.system,
                                 config=self.config, model=self.model, retrieval_calls=retrieval_calls,
                                 llm_calls_by_stage=stages, tokens=tokens, retrieval=retrieval)
+        record["telemetry"]["tokens_by_stage"] = by_stage
         record["manifest_id"] = self.manifest_id
+        record["semantic_fingerprint"] = self.semantic_fingerprint
         return record
+
+
+def _tokens_by_stage(before: Mapping[str, Sequence[int]],
+                     after: Mapping[str, Sequence[int]]) -> dict[str, dict[str, object]]:
+    """This question's per-schema token sums (``StageCounter.tokens`` deltas); ``complete`` is
+    False when a response had no usage or a call raised, so the sums are then a lower bound."""
+    out: dict[str, dict[str, object]] = {}
+    for name in sorted(after):
+        calls, tokens_in, tokens_out, _reported, unreported, errors = (
+            a - b for a, b in zip(after[name], before.get(name, [0] * 6)))
+        if calls:
+            out[name] = {"calls": calls, "input_tokens": tokens_in, "output_tokens": tokens_out,
+                         "complete": unreported == 0 and errors == 0}
+    return out
 
 
 def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | None,
                 model: str = DEFAULT_MODEL, temperature: float | None = None, seed: int | None = None,
                 pricing: Pricing | None = None, manifest_id: str | None = None,
-                llm: StructuredLlm | None = None, build: Callable | None = None) -> ExperimentRunner:
+                llm: StructuredLlm | None = None, build: Callable | None = None,
+                semantic=None) -> ExperimentRunner:
     """Open the real components for ``system``. ``llm`` replaces the OpenAI client (no token
-    usage is then reported); ``build`` replaces ``build_agent`` (tests)."""
+    usage is then reported); ``build`` replaces ``build_agent`` (tests). ``semantic`` is the one
+    SemanticLayer shared with the agent and recorded in every record (None: the default)."""
     config = experiment_config(system)
     if config.retriever_mode in ("hybrid", "hybrid_rerank") and chroma_dir is None:
         raise ValueError(f"{config.retriever_mode} retrieval needs a Chroma index directory")
@@ -368,11 +440,16 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
         llm = openai_llm(model, callbacks=[usage], temperature=temperature, seed=seed)
     if build is None:
         from src.agent.factory import build_agent as build
-    stages, retrieval = StageCounter(llm), RetrievalCounter()
+    if semantic is None:
+        from src.semantic import default_layer
+
+        semantic = default_layer()
+    stages, retrieval = StageCounter(llm, usage), RetrievalCounter()
     agent = build(config, llm=CountingLlm(stages), db=db, bm25_dir=bm25_dir, chroma_dir=chroma_dir,
-                  retriever_wrapper=retrieval)
+                  retriever_wrapper=retrieval, semantic=semantic)
     return ExperimentRunner(system, agent, config=config, model=model, stages=stages,
-                            retrieval=retrieval, usage=usage, pricing=pricing, manifest_id=manifest_id)
+                            retrieval=retrieval, usage=usage, pricing=pricing, manifest_id=manifest_id,
+                            semantic_fingerprint=semantic.fingerprint)
 
 
 def error_record(*, question_id, question: str, system: str, config: AgentConfig, model: str,

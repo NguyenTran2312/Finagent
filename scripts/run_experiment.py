@@ -6,7 +6,13 @@ Manual script (real LLM calls cost money). Run from the repository root:
         --questions QUESTIONS_JSONL --out OUT_JSONL --chroma-dir DIR
         [--db PATH] [--bm25-dir DIR] [--model NAME] [--temperature T] [--seed N]
         [--ids 1,2,3] [--limit N] [--resume]
-        [--input-price-per-mtok USD --output-price-per-mtok USD]
+        [--input-price-per-mtok USD --output-price-per-mtok USD] [--official]
+
+``--official`` marks a benchmark run: it refuses to start (and to resume) unless git works and the
+working tree is clean (no tracked changes, no untracked files; ignored paths do not count).
+Runs without it are exploratory and work as before. The manifest's ``code`` entry records
+``official``; its ``semantic`` entry holds the semantic-layer fingerprint, which every record
+also carries as ``semantic_fingerprint``.
 
 Only the ``id``, ``question`` and optional ``qa_history`` fields of each input line are read;
 any other field (e.g. a gold answer) is ignored and never reaches the system.
@@ -38,8 +44,16 @@ for _path in (REPO_ROOT / "src", REPO_ROOT):  # the pickled BM25 imports preproc
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from src.agent.experiment import SYSTEMS, Pricing, manifest_id, open_runner, run_manifest  # noqa: E402
+from src.agent.experiment import (  # noqa: E402
+    SYSTEMS,
+    Pricing,
+    clean_tree_problems,
+    manifest_id,
+    open_runner,
+    run_manifest,
+)
 from src.agent.llm import DEFAULT_MODEL  # noqa: E402
+from src.semantic import default_layer  # noqa: E402
 
 
 def _env_path(name: str, default: Path | None) -> Path | None:
@@ -140,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ids", default=None, help="comma-separated ids to run (default: all)")
     parser.add_argument("--limit", type=int, default=None, help="run at most N questions")
     parser.add_argument("--resume", action="store_true", help="skip ids already in --out")
+    parser.add_argument("--official", action="store_true",
+                        help="benchmark run: require a clean git tree (also when resuming)")
     parser.add_argument("--input-price-per-mtok", type=_price, default=None, metavar="USD")
     parser.add_argument("--output-price-per-mtok", type=_price, default=None, metavar="USD")
     args = parser.parse_args(argv)
@@ -163,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("give both --input-price-per-mtok and --output-price-per-mtok, or neither")
     if not os.environ.get("OPENAI_API_KEY"):
         parser.error("OPENAI_API_KEY is not set")
+    if args.official:
+        problems = clean_tree_problems(REPO_ROOT)
+        if problems:
+            parser.error(f"--official needs a clean git tree: {', '.join(problems)}")
 
     try:
         questions = read_questions(args.questions)
@@ -177,9 +197,11 @@ def main(argv: list[str] | None = None) -> int:
 
     pricing = (None if args.input_price_per_mtok is None
                else Pricing(args.input_price_per_mtok, args.output_price_per_mtok))
+    layer = default_layer()  # one instance for the manifest and the agent (spec 5.8)
     manifest = run_manifest(args.system, model=args.model, temperature=args.temperature, seed=args.seed,
                             pricing=pricing, questions=args.questions, db=args.db,
-                            bm25_dir=args.bm25_dir, chroma_dir=args.chroma_dir, repo_root=REPO_ROOT)
+                            bm25_dir=args.bm25_dir, chroma_dir=args.chroma_dir, repo_root=REPO_ROOT,
+                            semantic=layer, official=args.official)
     run_id = manifest_id(manifest)
     sidecar = manifest_path(args.out)
 
@@ -211,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
 
     runner = open_runner(args.system, db=args.db, bm25_dir=args.bm25_dir, chroma_dir=args.chroma_dir,
                          model=args.model, temperature=args.temperature, seed=args.seed,
-                         pricing=pricing, manifest_id=run_id)
+                         pricing=pricing, manifest_id=run_id, semantic=layer)
     print(f"{args.system}: {len(questions)} questions ({len(done)} already done) → {args.out} "
           f"[manifest {run_id[:12]}]")
     counts: dict[str, int] = {}

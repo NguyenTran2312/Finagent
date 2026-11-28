@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from collections import Counter
@@ -26,7 +27,10 @@ from src.agent.experiment import (
     Pricing,
     RetrievalCounter,
     StageCounter,
+    ExperimentRunner,
     TokenUsage,
+    _git_state,
+    clean_tree_problems,
     error_record,
     experiment_config,
     manifest_id,
@@ -37,13 +41,17 @@ from src.agent.experiment import (
     token_record,
 )
 from src.agent.factory import build_agent, reset_retriever_cache
+from src.agent.metrics import MetricChoices
 from src.agent.llm import CountingLlm, LlmMalformedOutput, LlmUnavailable, openai_llm
 from src.agent.solver import MALFORMED_DRAFT, NeedModel, SolutionDraft
-from src.agent.types import AgentConfig
+from src.agent.types import AgentConfig, AgentRun
 from src.calculation import Dimension, Quantity
 from src.extraction.extractor import LeafExtractor
 from src.extraction.retrieval import RankedTable
 from src.query_paraphrase import QueryParaphraser, QueryPlan
+from src.query_paraphrase.prompts import vocabulary_block
+from src.semantic import default_layer
+from src.semantic.layer import DEFAULT_METRICS_DIR, DEFAULT_SEMANTIC_DIR, SEMANTIC_FINGERPRINT_VERSION, SemanticLayer
 from tests.agent_fixtures import ScriptedLlm
 from tests.extraction_fixtures import record
 from tests.test_extraction_extractor import default_store, doc, is_rows, is_table, store_of, templates, tree
@@ -364,10 +372,10 @@ class TelemetryTest(unittest.TestCase):
 
 
 class RunRecordTest(unittest.TestCase):
-    def runner(self, *replies, config=ADVANCED):
+    def runner(self, *replies, config=ADVANCED, semantic=None):
         built = {}
 
-        def build(config, *, llm, db, bm25_dir, chroma_dir, retriever_wrapper):
+        def build(config, *, llm, db, bm25_dir, chroma_dir, retriever_wrapper, semantic=None):
             built.update(config=config, wrapper=retriever_wrapper)
             agent, _, _ = make_agent(config=config)
             # Route the agent's LLM through the runner's counters.
@@ -377,7 +385,8 @@ class RunRecordTest(unittest.TestCase):
 
         runner = open_runner("advanced_rag" if config is ADVANCED else "agentic_rag", db=Path("db"),
                              bm25_dir=Path("bm25"), chroma_dir=Path("chroma"), model="test-model",
-                             manifest_id="run-1", llm=ScriptedLlm(*replies), build=build)
+                             manifest_id="run-1", llm=ScriptedLlm(*replies), build=build,
+                             semantic=semantic or default_layer())
         return runner, built
 
     def test_exception_keeps_the_calls_made_before_it(self):
@@ -427,6 +436,22 @@ class RunRecordTest(unittest.TestCase):
         self.assertEqual((rec["calculation"], rec["verification"]["passed"]),
                          ({"code": None, "attempts": 0}, False))
 
+    def test_every_record_carries_fingerprint(self):
+        layer = default_layer()
+        runner, _ = self.runner(LOOKUP_PLAN, draft(), semantic=layer)
+        ok = runner.run(1, Q_LOOKUP)
+        with self.assertLogs("src.agent.experiment", level="ERROR"):
+            failed = runner.run(2, Q_LOOKUP)  # the scripted LLM is exhausted: the agent raises
+        self.assertEqual(ok["status"], "answered")
+        self.assertEqual(failed["status"], "error")
+        self.assertEqual({ok["semantic_fingerprint"], failed["semantic_fingerprint"]}, {layer.fingerprint})
+
+    def test_open_runner_passes_one_layer_to_build(self):
+        layer, seen = default_layer(), {}
+        open_runner("advanced_rag", db=Path("db"), bm25_dir=Path("bm25"), chroma_dir=Path("chroma"),
+                    llm=ScriptedLlm(), semantic=layer, build=lambda *a, **k: seen.update(k))
+        self.assertIs(seen["semantic"], layer)
+
     def test_hybrid_retrieval_requires_a_chroma_dir(self):
         with self.assertRaises(ValueError):
             open_runner("advanced_rag", db=Path("db"), bm25_dir=Path("bm25"), chroma_dir=None,
@@ -437,6 +462,89 @@ class RunRecordTest(unittest.TestCase):
                            error=RuntimeError("secret"), seconds=0.5)
         self.assertEqual((rec["status"], rec["reason"]), ("error", "exception:RuntimeError"))
         self.assertNotIn("secret", json.dumps(rec))
+
+
+class _UsageStub:
+    """Structured LLM that reports usage per schema through a TokenUsage, as a model callback would."""
+
+    def __init__(self, usage, *, report=True):
+        self.usage, self.report = usage, report
+
+    def __call__(self, prompt, schema):
+        tokens = {"QueryPlan": (100, 10), "MetricChoices": (50, 5)}[schema.__name__]
+        if self.report:
+            message = AIMessage(content="", usage_metadata={"input_tokens": tokens[0], "output_tokens": tokens[1],
+                                                            "total_tokens": sum(tokens)})
+        else:
+            message = AIMessage(content="")
+        self.usage.on_llm_end(LLMResult(generations=[[ChatGeneration(message=message)]]))
+
+
+class _CallingAgent:
+    def __init__(self, stages, schemas):
+        self.stages, self.schemas = stages, schemas
+
+    def run(self, question, qa_history=()):
+        for schema in self.schemas:
+            self.stages("p", schema)
+        return AgentRun("refused", "", "x", None, (), (), 0, 0.0)
+
+
+def _tokens_runner(stages, agent_schemas, usage):
+    return ExperimentRunner("advanced_rag", _CallingAgent(stages, agent_schemas), config=ADVANCED, model="m",
+                            stages=stages, retrieval=RetrievalCounter(), usage=usage,
+                            semantic_fingerprint="f" * 64)
+
+
+class TokensByStageTest(unittest.TestCase):
+    def runner(self, schemas):
+        usage = TokenUsage()
+        return _tokens_runner(StageCounter(_UsageStub(usage), usage), schemas, usage)
+
+    def test_tokens_by_stage_sums_to_total(self):
+        rec = self.runner([QueryPlan, MetricChoices, QueryPlan]).run(1, "q")
+        by_stage = rec["telemetry"]["tokens_by_stage"]
+        self.assertEqual(by_stage, {
+            "MetricChoices": {"calls": 1, "input_tokens": 50, "output_tokens": 5, "complete": True},
+            "QueryPlan": {"calls": 2, "input_tokens": 200, "output_tokens": 20, "complete": True}})
+        tokens = rec["telemetry"]["tokens"]
+        self.assertEqual(sum(v["input_tokens"] for v in by_stage.values()), tokens["input"])
+        self.assertEqual(sum(v["output_tokens"] for v in by_stage.values()), tokens["output"])
+
+    def test_tokens_are_per_record(self):
+        runner = self.runner([QueryPlan])
+        runner.run(1, "q")
+        self.assertEqual(runner.run(2, "q")["telemetry"]["tokens_by_stage"]["QueryPlan"]["input_tokens"], 100)
+
+    def test_tokens_without_usage_are_incomplete(self):
+        usage = TokenUsage()
+        reported, silent = _UsageStub(usage), _UsageStub(usage, report=False)
+        stages = StageCounter(lambda p, s: (silent if usage.reported else reported)(p, s), usage)
+        rec = _tokens_runner(stages, [QueryPlan, QueryPlan], usage).run(1, "q")
+        self.assertEqual(rec["telemetry"]["tokens_by_stage"],
+                         {"QueryPlan": {"calls": 2, "input_tokens": 100, "output_tokens": 10, "complete": False}})
+
+    def test_no_usage_means_no_stage_tokens(self):
+        stages = StageCounter(lambda p, s: None)
+        rec = _tokens_runner(stages, [QueryPlan], None).run(1, "q")
+        self.assertIsNone(rec["telemetry"]["tokens_by_stage"])
+
+    def test_record_has_no_per_call_list(self):
+        rec = self.runner([QueryPlan, MetricChoices]).run(1, "q")
+        for value in rec["telemetry"]["tokens_by_stage"].values():
+            self.assertEqual(set(value), {"calls", "input_tokens", "output_tokens", "complete"})
+
+    def test_failed_call_is_counted_and_incomplete(self):
+        usage = TokenUsage()
+
+        def failing(prompt, schema):
+            usage.on_llm_error(TimeoutError())
+            raise LlmUnavailable("TimeoutError")
+
+        stages = StageCounter(failing, usage)
+        with self.assertRaises(LlmUnavailable):
+            stages("p", QueryPlan)
+        self.assertEqual(stages.tokens["QueryPlan"], [1, 0, 0, 0, 0, 1])
 
 
 def _index_dirs(root: Path) -> None:
@@ -488,9 +596,79 @@ class ManifestTest(unittest.TestCase):
         self.questions.write_text('{"id": 1, "question": "y"}\n', encoding="utf-8")
         self.assertNotEqual(base, manifest_id(self.manifest()))
 
+    def test_manifest_has_semantic_identity(self):
+        layer = default_layer()
+        manifest = self.manifest(semantic=layer)
+        self.assertEqual(manifest["manifest_version"], 2)
+        self.assertEqual(manifest["semantic"], {"fingerprint": layer.fingerprint,
+                                                "version": SEMANTIC_FINGERPRINT_VERSION,
+                                                "vocabulary_chars": len(vocabulary_block(layer))})
+        self.assertEqual(manifest["semantic"]["version"], 1)
+        self.assertIs(manifest["code"]["official"], False)
+        self.assertIs(self.manifest(semantic=layer, official=True)["code"]["official"], True)
+
+    def test_changed_fingerprint_changes_manifest_id(self):
+        metrics, semantic = self.tmp / "metrics", self.tmp / "semantic"
+        shutil.copytree(DEFAULT_METRICS_DIR, metrics)
+        shutil.copytree(DEFAULT_SEMANTIC_DIR, semantic)
+        original = SemanticLayer.load(metrics, semantic)
+        path = metrics / "corporate_leaves.yaml"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("doanh thu bán hàng và cung cấp dịch vụ,", text)
+        path.write_text(text.replace("doanh thu bán hàng và cung cấp dịch vụ,", "doanh thu bán hàng dịch vụ,", 1),
+                        encoding="utf-8", newline="\n")
+        changed = SemanticLayer.load(metrics, semantic)
+        self.assertNotEqual(original.fingerprint, changed.fingerprint)
+        first, second = self.manifest(semantic=original), self.manifest(semantic=changed)
+        self.assertNotEqual(manifest_id(first), manifest_id(second))
+        self.assertEqual(_load_script()._manifest_differences(first, second), ["semantic"])
+
+    def test_manifest_defaults_to_the_default_layer(self):
+        self.assertEqual(self.manifest()["semantic"]["fingerprint"], default_layer().fingerprint)
+
     def test_git_state_is_none_outside_a_repository(self):
         manifest = self.manifest(repo_root=self.tmp)
-        self.assertEqual(manifest["code"], {"commit": None, "dirty": None})
+        git = {key: value for key, value in manifest["code"].items() if key != "official"}  # official is a flag
+        self.assertEqual(git, {"commit": None, "dirty": None, "untracked": None})
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class OfficialRunTest(unittest.TestCase):
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.repo, ignore_errors=True))
+        self.git("init", "-q")
+        (self.repo / ".gitignore").write_text("outputs/\n", encoding="utf-8")
+        (self.repo / "a.txt").write_text("one\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+
+    def test_tracked_changes(self):
+        (self.repo / "a.txt").write_text("two\n", encoding="utf-8")
+        self.assertEqual(clean_tree_problems(self.repo), ["tracked changes"])
+
+    def test_untracked_files(self):
+        (self.repo / "new.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(clean_tree_problems(self.repo), ["untracked files"])
+
+    def test_clean_tree_ignores_ignored_paths(self):
+        (self.repo / "outputs").mkdir()
+        (self.repo / "outputs" / "x.jsonl").write_text("{}", encoding="utf-8")
+        self.assertEqual(clean_tree_problems(self.repo), [])
+
+    def test_not_a_repository(self):
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(other, ignore_errors=True))
+        self.assertEqual(clean_tree_problems(other), ["git unavailable"])
+
+    def test_git_state_reports_untracked(self):
+        self.assertIs(_git_state(self.repo)["untracked"], False)
+        (self.repo / "new.txt").write_text("x", encoding="utf-8")
+        state = _git_state(self.repo)
+        self.assertEqual((state["dirty"], state["untracked"]), (False, True))
 
 
 def _load_script():
@@ -530,6 +708,7 @@ class RunExperimentScriptTest(unittest.TestCase):
             + json.dumps({"id": 2, "question": "Câu hai?"}) + "\n", encoding="utf-8")
         self.out = self.tmp / "out.jsonl"
         self.stderr = ""
+        self.problems = []
 
     def argv(self, *extra, system="advanced_rag"):
         return ["--system", system, "--questions", str(self.questions), "--out", str(self.out),
@@ -540,7 +719,9 @@ class RunExperimentScriptTest(unittest.TestCase):
         runner, stderr = FakeRunner(), io.StringIO()
         # Git is real in ManifestTest; here it only slows the tests down (about 2 s per call).
         with mock.patch.object(self.script, "open_runner", side_effect=runner.open) as opener, \
-                mock.patch("src.agent.experiment._git_state", return_value={"commit": "c" * 40, "dirty": False}), \
+                mock.patch.object(self.script, "clean_tree_problems", side_effect=lambda root: list(self.problems)), \
+                mock.patch("src.agent.experiment._git_state",
+                           return_value={"commit": "c" * 40, "dirty": False, "untracked": False}), \
                 mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test"}), \
                 redirect_stdout(io.StringIO()), redirect_stderr(stderr):
             try:
@@ -633,6 +814,45 @@ class RunExperimentScriptTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.main("--resume")
         self.assertIn("not a JSON record", self.stderr)
+
+    def test_official_refuses_dirty_tree(self):
+        self.problems = ["tracked changes"]
+        with self.assertRaises(SystemExit) as caught:
+            self.main("--official")
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("tracked changes", self.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_official_clean_tree_runs_and_is_labelled(self):
+        code, _, _ = self.main("--official")
+        self.assertEqual((code, self.sidecar()["code"]["official"]), (0, True))
+
+    def test_non_official_dirty_tree_runs(self):
+        self.problems = ["tracked changes"]
+        code, _, _ = self.main()
+        self.assertEqual(code, 0)
+        self.assertIs(self.sidecar()["code"]["official"], False)
+        self.assertEqual([r["id"] for r in self.records()], [1, 2])
+
+    def test_official_resume_refuses_once_dirty(self):
+        self.main("--official", "--limit", "1")
+        self.problems = ["tracked changes"]
+        with self.assertRaises(SystemExit):
+            self.main("--official", "--resume")
+        self.assertIn("tracked changes", self.stderr)
+        self.assertEqual([r["id"] for r in self.records()], [1])
+
+    def test_resume_refuses_when_official_flag_changes(self):
+        self.main("--limit", "1")
+        with self.assertRaises(SystemExit):
+            self.main("--official", "--resume")
+        self.assertIn("manifest differs", self.stderr)
+        self.assertIn("code", self.stderr)
+
+    def test_layer_is_loaded_once_and_shared(self):
+        _, _, opener = self.main()
+        self.assertIs(opener.call_args.kwargs["semantic"], default_layer())
+        self.assertEqual(self.sidecar()["semantic"]["fingerprint"], default_layer().fingerprint)
 
     def test_rejects_bad_arguments(self):
         for extra in (("--ids", "9"), ("--input-price-per-mtok", "1"), ("--temperature", "3")):
