@@ -921,5 +921,46 @@ class SemanticLayerTests(ValidationTestCase):
                                  today | IMPLIED_SCOPES.get(phrase, set()))
 
 
+class F10DateTests(ValidationTestCase):
+    """Dates are period facts of questions and plan fields (spec 5.5, F10)."""
+    QUESTION = "Tổng tài sản của HSG tại ngày 30/09/2017 là bao nhiêu?"
+    FIELDS = dict(ticker="HSG", year=2017, metric="total_assets")
+
+    def codes(self, result):
+        return {issue.code for issue in result.issues}
+
+    def check(self, question=QUESTION, history=None, **fields):
+        return run(plan(question, sq(**dict(self.FIELDS, **fields))), question, history)
+
+    def test_dropped_date_is_missing_period(self):
+        self.assertInvalid(self.check(), "missing_period")
+
+    def test_annual_period_for_date_is_missing_period(self):
+        self.assertIn("missing_period", self.codes(self.check(period="năm 2017")))
+
+    def test_kept_date_is_valid_without_date_in_search_query(self):
+        self.assertValid(self.check(period="30/09/2017", search="Tổng tài sản HSG 2017"))
+
+    def test_plan_date_absent_from_question_is_invented(self):
+        self.assertIn("invented_period", self.codes(self.check(period="31/12/2017")))
+
+    def test_inherited_date_differing_from_history(self):
+        history = [QATurn(question=self.QUESTION)]
+        result = self.check("Còn HPG thì sao?", history, ticker="HPG", period="31/12/2017",
+                            refs={"metric": 0, "year": 0, "period": 0})
+        self.assertIn("context_value_not_in_history", self.codes(result))
+
+    def test_date_in_search_query_but_not_in_period(self):
+        question = "Tổng tài sản của HSG năm 2017 là bao nhiêu?"
+        result = self.check(question, search="Tổng tài sản HSG ngày 30/09/2017")
+        self.assertIn("search_text_conflict", self.codes(result))
+
+    def test_each_notation_is_missing_period_when_dropped(self):
+        for written in ("30/09/2017", "30-09-2017", "30.09.2017", "30 tháng 9 năm 2017"):
+            with self.subTest(written=written):
+                question = f"Tổng tài sản của HSG tại ngày {written} là bao nhiêu?"
+                self.assertIn("missing_period", self.codes(self.check(question)))
+
+
 if __name__ == "__main__":
     unittest.main()

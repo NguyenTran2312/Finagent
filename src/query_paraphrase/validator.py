@@ -24,6 +24,7 @@ from src.preprocess.cleaner import clean_text, fold_text
 from src.query_paraphrase.entities import EntityRegistry
 from src.query_paraphrase.schemas import ParaphraseResult, QATurn, QueryPlan, ValidationIssue
 from src.semantic import SemanticLayer, default_layer
+from src.semantic.dimensions import date_labels, mask_dates
 
 INVALID, CLARIFY = "invalid", "needs_clarification"
 _FIELDS = ("ticker", "year", "metric", "scope", "period", "unit")
@@ -37,7 +38,8 @@ def _compile(pairs):
 # Folded text. Labels are compared as sets; no equivalence (e.g. 6 tháng = H1) is inferred.
 _PERIODS = _compile((("q1", r"\b(?:quy (?:1|i)|q1)\b"), ("q2", r"\b(?:quy (?:2|ii)|q2)\b"),
                      ("q3", r"\b(?:quy (?:3|iii)|q3)\b"), ("q4", r"\b(?:quy (?:4|iv)|q4)\b"),
-                     ("h1", r"\bh1\b"), ("h2", r"\bh2\b"), ("6m", r"\b6 thang\b"),
+                     ("h1", r"\b(?:h1|nua (?:dau nam|nam dau))\b"),
+                     ("h2", r"\b(?:h2|nua (?:cuoi nam|nam cuoi))\b"), ("6m", r"\b6 thang\b"),
                      ("9m", r"\b9 thang\b"), ("half_year", r"\bban nien\b"),
                      ("cumulative", r"\bluy ke\b")))
 
@@ -218,7 +220,8 @@ def _facts(text: str, registry: EntityRegistry, semantic: SemanticLayer) -> dict
             "year": set(refine_question(text, set(), default_scope=None)["years"]),
             "metric": semantic.find_metrics(text),
             "scope": _scopes(text, semantic),
-            "period": _labels(folded, _PERIODS), "unit": _labels(_norm(text), _UNITS)}
+            "period": _labels(folded, _PERIODS) | date_labels(text),
+            "unit": _labels(_norm(text), _UNITS)}
 
 
 def _unknown_entities(text: str, registry: EntityRegistry, semantic: SemanticLayer) -> set[str]:
@@ -236,7 +239,9 @@ def _bare_follow_up(question: str, registry: EntityRegistry, semantic: SemanticL
     text = _norm(_mask_weak_tickers(question, registry))
     for pattern in (_FOLLOW_UP, *(pattern for _, pattern in _UNITS)):
         text = pattern.sub(" ", text)
-    folded = fold_text(text)  # folding is stable, so spans index this string
+    # Dates are masked before folding, which removes their separators. A masked span is one
+    # space and folding is stable, so the spans below index this string.
+    folded = fold_text(mask_dates(text))
     for start, end, _ in reversed(registry.mention_spans(folded)):
         folded = folded[:start] + " " + folded[end:]
     scopes = [re.compile(_words(re.escape(term)))
@@ -244,7 +249,22 @@ def _bare_follow_up(question: str, registry: EntityRegistry, semantic: SemanticL
     for pattern in (semantic.metric_phrase_pattern(), _YEAR, *scopes,
                     *(p for _, p in _PERIODS)):
         folded = pattern.sub(" ", folded)
+    folded = semantic.mask_annual(folded)  # "cả năm" states a period; it is no metric word
     return not set(folded.split()) - _FILLER
+
+
+def _mask_periods(text: str) -> str:
+    """Folded RAW text with dates and _PERIODS matches blanked, so "nửa cuối năm" is not
+    "cuối năm". Dates are masked before folding, which removes their separators."""
+    folded = fold_text(mask_dates(text))
+    for _, pattern in _PERIODS:
+        folded = pattern.sub(" ", folded)
+    return folded
+
+
+def _states_period(question: str, facts, semantic: SemanticLayer) -> bool:
+    """The current question states a period: a period fact or an explicit full year."""
+    return bool(facts["period"]) or semantic.states_annual(_mask_periods(question))
 
 
 def _values(sq) -> dict[str, set]:
@@ -253,7 +273,8 @@ def _values(sq) -> dict[str, set]:
             "year": {sq.year} if sq.year is not None else set(),
             "metric": {sq.metric} if sq.metric else set(),
             "scope": {sq.scope} if sq.scope else set(),
-            "period": _labels(fold_text(sq.period), _PERIODS) if sq.period else set(),
+            "period": (_labels(fold_text(sq.period), _PERIODS) | date_labels(sq.period)
+                       if sq.period else set()),
             "unit": _labels(_norm(sq.unit), _UNITS) if sq.unit else set()}
 
 
@@ -331,7 +352,7 @@ def _input_issues(question: str, facts, registry: EntityRegistry, semantic: Sema
     return pairs, []
 
 
-def _subquery_issues(plan, question, facts, history, registry, semantic):
+def _subquery_issues(plan, question, facts, history, registry, semantic, *, states_period):
     follow_up = bool(_FOLLOW_UP.search(_norm(question)))
     metric_reference = follow_up and (bool(_METRIC_REFERENCE.search(_norm(question)))
                                       or _bare_follow_up(question, registry, semantic))
@@ -367,7 +388,7 @@ def _subquery_issues(plan, question, facts, history, registry, semantic):
             elif index not in history:
                 add(INVALID, "context_ref_out_of_window", f"{field} refers to turn {index} "
                     "outside the retained history")
-            elif facts[key]:
+            elif facts[key] or (key == "period" and states_period):
                 add(INVALID, "context_overrides_question",
                     f"{field} is stated in the current question")
             elif not present[field]:
@@ -440,6 +461,34 @@ def _subquery_issues(plan, question, facts, history, registry, semantic):
         if (len(stated) > 1 and not stated <= taken) or later - taken:
             issues.append(_issue(CLARIFY, "ambiguous_context", f"{key} inherited from turn "
                                  f"{index} has several plausible antecedents in history"))
+    return issues
+
+
+def _period_context_issues(plan, question, facts, history, registry, semantic, *,
+                           states_period):
+    """A follow-up that states no period keeps the periods of the turns it references
+    (spec 5.5 R2). A period with no recognized label ("năm 2023") keeps nothing."""
+    if not _FOLLOW_UP.search(_norm(question)) or states_period:
+        return []
+    periods = {t: _facts(history[t].question, registry, semantic)["period"] for t in history}
+    refs = {sq.id: set(sq.context_refs.values()) & history.keys() for sq in plan.subqueries}
+    issues = []
+    if not any(refs.values()) and any(periods.values()):
+        issues.append(_issue(CLARIFY, "unresolved_period_context", "follow-up states no period "
+                             "and references no turn, but the history states one"))
+    for sq in plan.subqueries:
+        if refs[sq.id] and "period" not in sq.context_refs and any(
+                periods[t] for t in refs[sq.id]):
+            issues.append(_issue(CLARIFY, "unresolved_period_context", "a referenced turn "
+                                 "states a period that is neither stated nor inherited", sq.id))
+    for t in sorted({sq.context_refs["period"] for sq in plan.subqueries
+                     if "period" in sq.context_refs} & history.keys()):
+        carriers = [sq for sq in plan.subqueries
+                    if sq.context_refs.get("period") == t and sq.period is not None]
+        kept = set().union(*(_values(sq)["period"] for sq in carriers))
+        if carriers and periods[t] - kept:
+            issues.append(_issue(CLARIFY, "unresolved_period_context", f"period of turn {t} "
+                                 f"is not fully kept: {sorted(periods[t] - kept)}"))
     return issues
 
 
@@ -590,7 +639,11 @@ def validate_plan(raw, question: str, qa_history: list[QATurn] | None = None, *,
     scope_issues = _scope_conflict_issues(plan, question, semantic)
     if blockers := [issue for issue in scope_issues if issue[0] == CLARIFY]:
         return _result(blockers)  # the question contradicts itself; no plan can resolve it
-    issues = (_subquery_issues(plan, question, facts, history, registry, semantic)
+    states_period = _states_period(question, facts, semantic)
+    issues = (_subquery_issues(plan, question, facts, history, registry, semantic,
+                               states_period=states_period)
+              + _period_context_issues(plan, question, facts, history, registry, semantic,
+                                       states_period=states_period)
               + scope_issues
               + _coverage_issues(plan, facts, pairs) + _operation_issues(plan, question, facts)
               + _mention_issues(plan, question, registry) + _document_type_issues(plan, question))
