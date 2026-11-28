@@ -2,7 +2,11 @@ import json
 import unittest
 from pathlib import Path
 
+import re
+
 from src.calculation.metric_tree import MetricTree, TEMPLATES
+from src.query_paraphrase import prompts
+from src.semantic import default_layer
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -28,6 +32,11 @@ class SemanticGuardTests(unittest.TestCase):
     def test_leaf_codes_and_dimensions_unchanged(self):
         expected = json.loads((FIXTURES / "leaf_definitions_snapshot.json").read_text(encoding="utf-8"))
         self.assertEqual(leaf_definitions(MetricTree.load()), expected)
+
+    def test_prompt_template_has_no_metric_id(self):
+        for metric_id in default_layer().metric_ids():
+            self.assertIsNone(re.search(rf"(?<![A-Za-z0-9_]){re.escape(metric_id)}(?![A-Za-z0-9_])",
+                                        prompts._INSTRUCTIONS), metric_id)
 
 
 if __name__ == "__main__":

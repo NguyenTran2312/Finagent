@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 import unittest
 
 from pydantic import BaseModel
@@ -8,10 +9,14 @@ from config.settings import ParaphraseSettings
 from src.query_paraphrase import (QATurn, QueryParaphraser, QueryPlan, SemanticReview,
                                   build_paraphrase_prompt, prepare_history,
                                   structured_llm_adapter, validate_plan)
-from src.query_paraphrase.metric_catalog import METRIC_CATALOG
+from src.preprocess.cleaner import fold_text
+from src.query_paraphrase.prompts import _INSTRUCTIONS, vocabulary_block
+from src.semantic import default_layer
 from tests.test_query_validation import REGISTRY, SETTINGS, Q_VJC, plan, sq
 
 SECRET = "sk-secret-token-123 https://internal.example/key"
+
+LAYER = default_layer()
 
 
 class ProviderError(Exception):
@@ -73,9 +78,48 @@ class PromptTests(unittest.TestCase):
     def test_schema_and_catalog_embedded(self):
         schema = json.dumps(QueryPlan.model_json_schema(), ensure_ascii=False, indent=2)
         self.assertIn(schema, self.prompt)
-        for metric in METRIC_CATALOG.values():
-            self.assertIn(metric.id, self.prompt)
-            self.assertIn(metric.label_vi, self.prompt)
+        for term in LAYER.metric_vocabulary():
+            self.assertIn(term.id, self.prompt)
+            for label in term.labels:
+                self.assertIn(label, self.prompt)
+
+    def test_prompt_lists_generated_vocabulary(self):
+        prompt = build_paraphrase_prompt("q", [], settings=SETTINGS, semantic=LAYER)
+        self.assertIn(vocabulary_block(LAYER), prompt)
+        self.assertIn("- net_revenue [corporate]:", prompt)
+
+    def test_prompt_shows_exactly_recognized_terms(self):
+        shown = set()
+        for line in vocabulary_block(LAYER).splitlines():
+            head, _, rest = line.partition(": ")
+            metric_id = head.split()[1]
+            rest = rest.split(" — ")[0]
+            terms = []
+            for part in rest.split("; "):
+                for piece in part.split(" / "):
+                    terms += re.split(r", (?![^()]*\))", piece)  # not inside "(a, b)"
+            for term in terms:
+                scoped = term.endswith(")") and " (scope: " in term
+                text = term.split(" (scope: ")[0] if scoped else term
+                self.assertEqual(LAYER.find_metrics(text), {metric_id}, (metric_id, text))
+                shown.add(fold_text(text))
+        self.assertEqual(shown, set(LAYER._terms))
+
+    def test_scoped_alias_shown_with_scope(self):
+        self.assertIn("lnst hợp nhất (scope: consolidated)", vocabulary_block(LAYER))
+
+    def test_rule_6_has_single_exception_sentence(self):
+        prompt = build_paraphrase_prompt("q", [], settings=SETTINGS, semantic=LAYER)
+        self.assertEqual(prompt.count("trừ khi danh mục chỉ tiêu liệt kê cụm đó kèm `(scope: …)`"), 1)
+        self.assertIn("cổ đông công ty mẹ", prompt)
+        for scope_id, folded in LAYER.scope_terms().items():
+            written = next(s.aliases for s in LAYER.dimensions.scopes if s.id == scope_id)
+            self.assertEqual(tuple(fold_text(a) for a in written), folded)
+            self.assertIn(f'scope="{scope_id}": {", ".join(written)}', prompt)
+
+    def test_rule_10_period_inheritance_sentence(self):
+        self.assertIn('context_refs["period"]', _INSTRUCTIONS)
+        self.assertIn("không được bỏ kỳ đó", _INSTRUCTIONS)
 
     def test_no_legacy_defaults(self):
         for text in ("Lotus", "2024", "FinSage"):
@@ -102,7 +146,7 @@ class PromptTests(unittest.TestCase):
         self.assertIn(Q_VJC, prompt)
 
     def test_guidance_for_scope_units_tickers_and_years(self):
-        for text in ('scope="separate"', "công ty mẹ X", "bao nhiêu phần trăm", "bao nhiêu lần",
+        for text in ('scope="separate"', "bao nhiêu phần trăm", "bao nhiêu lần",
                      "operation_description", "luôn điền `ticker`", "mỗi năm"):
             self.assertIn(text, self.prompt)
 
