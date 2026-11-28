@@ -548,8 +548,8 @@ wording is unsupported.
       non-overlapping, over whole words;
     - `find_metrics(text) -> set[str]`;
     - `metric_phrase_pattern() -> re.Pattern`, over folded text, longest first;
-    - `is_metric_term(token) -> bool`, true when the folded token is a word of any recognition
-      term;
+    - `is_metric_term(token) -> bool`, true when the folded token is a complete recognition
+      term, not merely a word of one (F4 amendment (user-approved 2026-11-28));
     - `scope_terms() -> dict[str, tuple[str, ...]]`, mapping scope id to its folded aliases;
     - `find_scopes(text) -> set[str]`;
     - `period_support(period, ticker, year) -> PeriodSupport`;
@@ -881,6 +881,8 @@ metric-term-not-ticker. The paraphraser wires one layer through. Existing tests 
   - The simulation in "Intentional behaviour changes" shows them failing with
     `metric_not_normalized`, `missing_metric` and `search_text_conflict` until they are
     normalized.
+- Modify (F4 amendment (user-approved 2026-11-28)): `src/semantic/layer.py`, `is_metric_term` only: whole-term membership;
+  the word set it used is removed. Test: `tests/test_semantic_layer.py` (add).
 - No other file is edited in this task. `src/agent/metrics.py` still holds `CATALOG_TO_TREE`, and
   N fixtures keep their `metric_text`, so mapping stays on the alias path until Task 10.
 
@@ -920,7 +922,8 @@ metric-term-not-ticker. The paraphraser wires one layer through. Existing tests 
     T ≠ S → CLARIFY `conflicting_scope`, with no subquery id.
   - `scope=None` gives `missing_scope` through the existing coverage rule. Add no new code for it.
 - `_unknown_entities` additionally drops candidates where `semantic.is_metric_term(candidate)`
-  (F4).
+  (F4): only a candidate that is a whole recognition term. A word of a longer term stays a
+  candidate (F4 amendment (user-approved 2026-11-28)).
 
 - [ ] **Step 1: Migrate the fixtures (T6), then write the new failing tests.**
   - **R renames**, in the five test files listed:
@@ -988,6 +991,12 @@ metric-term-not-ticker. The paraphraser wires one layer through. Existing tests 
       rule 3.
     - `test_f4_cfo_is_not_unknown_entity`. A question with "CFO của VJC năm 2023" and
       `metric="cfo"` has no `unknown_entity` issue.
+    - `test_f4_alias_word_is_still_unknown_entity` (F4 amendment (user-approved 2026-11-28)). "Doanh thu {code} năm 2023?"
+      for unregistered codes that are words of longer terms (SAN, TIN, VON, CAP), with
+      `metric="net_revenue"`, gives `needs_clarification` with `unknown_entity`, for a null
+      ticker and for a plan ticker VJC. In `tests/test_semantic_layer.py`,
+      `test_is_metric_term_is_whole_term_only`: false for "SAN", "TIN", "VON", "thu" and "EPS"
+      (only "eps cơ bản" is a term); true for "LNST", "ROE", "EBIT".
     - `test_f9_label_only_question_is_valid`. For each of the 9 label-not-alias nodes, a question
       that uses only its label, with `metric=<id>`, is `valid`. Pick a ticker of the node's
       template: VJC for corporate, ACB for bank. The 9 ids come from the F9 computation in the

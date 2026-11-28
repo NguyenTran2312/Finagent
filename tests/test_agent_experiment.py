@@ -55,9 +55,9 @@ ADVANCED, AGENTIC = experiment_config("advanced_rag"), experiment_config("agenti
 # --- single hop: one subquery, one fact ---------------------------------------------------------
 Q_LOOKUP = "Chi phí lãi vay năm 2023 của VJC là bao nhiêu tỷ đồng?"
 LOOKUP_PLAN = QueryPlan.model_validate(
-    plan(Q_LOOKUP, sq(ticker="VJC", year=2023, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+    plan(Q_LOOKUP, sq(ticker="VJC", year=2023, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
 BAD_YEAR_PLAN = QueryPlan.model_validate(  # the validator rejects a year absent from the question
-    plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+    plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
 INTEREST_2023 = NeedModel(node_id="interest_expense", ticker="VJC", year=2023)
 INTEREST_2022 = NeedModel(node_id="interest_expense", ticker="VJC", year=2022)
 GOOD_CODE = 'def solution():\n    return answer(fact("interest_expense", "VJC", 2023), "ty")\n'
@@ -67,8 +67,8 @@ CODE_2022 = 'def solution():\n    return answer(fact("interest_expense", "VJC", 
 Q_CHANGE = "Chi phí lãi vay của VJC năm 2023 thay đổi bao nhiêu tỷ đồng so với năm 2022?"
 CHANGE_PLAN = QueryPlan.model_validate(plan(
     Q_CHANGE,
-    sq("q1", ticker="VJC", year=2023, metric_text="chi phí lãi vay", unit="tỷ đồng"),
-    sq("q2", ticker="VJC", year=2022, metric_text="chi phí lãi vay", unit="tỷ đồng"),
+    sq("q1", ticker="VJC", year=2023, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng"),
+    sq("q2", ticker="VJC", year=2022, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng"),
     operation="calculate",
     relationships=[{"kind": "calculate", "subquery_ids": ["q1", "q2"], "description": None}]))
 CHANGE_CODE = ('def solution():\n    return answer(fact("interest_expense", "VJC", 2023)'
@@ -76,7 +76,7 @@ CHANGE_CODE = ('def solution():\n    return answer(fact("interest_expense", "VJC
 
 # --- metric with a prior-year balance: ROE = PAT / avg(owners_equity[t], owners_equity[t-1]) ----
 Q_ROE = "ROE của VJC năm 2023 là bao nhiêu phần trăm?"
-ROE_PLAN = QueryPlan.model_validate(plan(Q_ROE, sq(ticker="VJC", year=2023, metric_text="roe", unit="%")))
+ROE_PLAN = QueryPlan.model_validate(plan(Q_ROE, sq(ticker="VJC", year=2023, metric="roe", metric_text="roe", unit="%")))
 ROE_CODE = 'def solution():\n    return answer(metric("roe", "VJC", 2023), "percent")\n'
 ROE_NEED = NeedModel(node_id="roe", ticker="VJC", year=2023)
 
@@ -247,7 +247,7 @@ class AdvancedRagPipelineTest(unittest.TestCase):
     def test_missing_evidence_is_refused(self):
         question = "Chi phí lãi vay năm 2030 của VJC là bao nhiêu tỷ đồng?"
         missing_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2030, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+            plan(question, sq(ticker="VJC", year=2030, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
         code = GOOD_CODE.replace("2023", "2030")
         need = NeedModel(node_id="interest_expense", ticker="VJC", year=2030)
         agent, _, stages = make_agent(missing_plan, draft(code=code, needs=(need,)), config=ADVANCED)

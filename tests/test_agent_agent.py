@@ -14,7 +14,7 @@ from tests.test_query_validation import REGISTRY, SETTINGS, plan, sq
 
 Q_LOOKUP = "Chi phí lãi vay năm 2023 của VJC là bao nhiêu tỷ đồng?"
 LOOKUP_PLAN = QueryPlan.model_validate(
-    plan(Q_LOOKUP, sq(ticker="VJC", year=2023, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+    plan(Q_LOOKUP, sq(ticker="VJC", year=2023, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
 INTEREST_2023 = NeedModel(node_id="interest_expense", ticker="VJC", year=2023)
 GOOD_CODE = 'def solution():\n    return answer(fact("interest_expense", "VJC", 2023), "ty")\n'
 BAD_CODE = 'def solution():\n    import os\n    return answer(fact("interest_expense", "VJC", 2023), "ty")\n'
@@ -78,7 +78,7 @@ class ReasoningAgentTest(unittest.TestCase):
         question = "Còn năm 2023 của công ty đó?"
         history = [QATurn(question="Doanh thu VJC và HPG năm 2022?")]
         scripted_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2023, metric="revenue", refs={"ticker": 0, "metric": 0})))
+            plan(question, sq(ticker="VJC", year=2023, metric="net_revenue", refs={"ticker": 0, "metric": 0})))
         agent, scripted, _ = make_agent(scripted_plan)
         run = agent.run(question, history)
         self.assertEqual((run.status, run.reason, run.answer), ("clarify", "clarify", None))
@@ -93,7 +93,7 @@ class ReasoningAgentTest(unittest.TestCase):
         question = "Còn năm 2023?"
         history = [{"question": "Doanh thu VJC năm 2022 là bao nhiêu?", "answer": "Khoảng 40.000 tỷ đồng."}]
         scripted_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2023, metric="revenue", refs={"ticker": 0, "metric": 0})))
+            plan(question, sq(ticker="VJC", year=2023, metric="net_revenue", refs={"ticker": 0, "metric": 0})))
         agent, scripted, _ = make_agent(scripted_plan, LlmUnavailable("TimeoutError"))
         run = agent.run(question, history)
         self.assertIn("Doanh thu VJC năm 2022 là bao nhiêu?", scripted.prompts[0])
@@ -102,7 +102,7 @@ class ReasoningAgentTest(unittest.TestCase):
     def test_invalid_plan_refused(self):
         # An invalid plan gets one repair paraphrase; a second invalid plan is refused.
         scripted_plan = QueryPlan.model_validate(
-            plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+            plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
         agent, scripted, _ = make_agent(scripted_plan, scripted_plan)
         run = agent.run(Q_LOOKUP)
         self.assertEqual((run.status, run.reason, run.answer), ("refused", "plan_invalid", None))
@@ -114,7 +114,7 @@ class ReasoningAgentTest(unittest.TestCase):
 
     def test_invalid_plan_repaired_once_with_validator_feedback(self):
         bad_plan = QueryPlan.model_validate(
-            plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+            plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
         agent, scripted, _ = make_agent(bad_plan, LOOKUP_PLAN, draft())
         run = agent.run(Q_LOOKUP)
         self.assertEqual(run.status, "answered", run.text)
@@ -129,7 +129,7 @@ class ReasoningAgentTest(unittest.TestCase):
 
     def test_clarify_and_unavailable_are_not_repaired(self):
         question = "Doanh thu ZZZ năm 2023?"
-        unknown = QueryPlan.model_validate(plan(question, sq(ticker="VJC", year=2023, metric="revenue")))
+        unknown = QueryPlan.model_validate(plan(question, sq(ticker="VJC", year=2023, metric="net_revenue")))
         agent, scripted, _ = make_agent(unknown)
         run = agent.run(question)
         self.assertEqual((run.status, run.llm_calls, len(scripted.prompts)), ("clarify", 1, 1))
@@ -139,7 +139,7 @@ class ReasoningAgentTest(unittest.TestCase):
 
     def test_missing_ticker_refused(self):
         question = "Doanh thu năm 2023 là bao nhiêu?"
-        agent, _, _ = make_agent(QueryPlan.model_validate(plan(question, sq(year=2023, metric="revenue"))))
+        agent, _, _ = make_agent(QueryPlan.model_validate(plan(question, sq(year=2023, metric="net_revenue"))))
         run = agent.run(question)
         self.assertEqual((run.status, run.reason), ("refused", "plan_invalid"))
         self.assertIn("- q1", run.text)
@@ -150,7 +150,7 @@ class ReasoningAgentTest(unittest.TestCase):
     def test_sub_annual_period_refused(self):
         question = "Doanh thu quý 2 năm 2023 của VJC là bao nhiêu?"
         scripted_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2023, metric="revenue", period="quý 2")))
+            plan(question, sq(ticker="VJC", year=2023, metric="net_revenue", period="quý 2")))
         agent, _, _ = make_agent(scripted_plan)
         run = agent.run(question)
         self.assertEqual((run.status, run.reason, run.answer), ("refused", "plan_invalid", None))
@@ -198,7 +198,7 @@ class ReasoningAgentTest(unittest.TestCase):
     def test_facts_missing_refused(self):
         question = "Chi phí lãi vay năm 2021 của VJC là bao nhiêu tỷ đồng?"
         scripted_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2021, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+            plan(question, sq(ticker="VJC", year=2021, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
         code = 'def solution():\n    return answer(fact("interest_expense", "VJC", 2021), "ty")\n'
         need = NeedModel(node_id="interest_expense", ticker="VJC", year=2021)
         agent, _, _ = make_agent(scripted_plan, draft(code=code, value="-1", needs=(need,)))

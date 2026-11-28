@@ -106,7 +106,6 @@ class SemanticLayer:
         self._terms = self._build_term_index()
         self._check_fiscal_year_ends()
         self._pattern = _whole_words(self._terms)
-        self._words = frozenset(w for term in self._terms for w in term.split())
         self._scope_terms = {s.id: tuple(fold_text(a) for a in s.aliases)
                              for s in dimensions.scopes}
         self._scope_patterns = tuple((scope, _whole_words(terms))
@@ -242,7 +241,8 @@ class SemanticLayer:
         return self._pattern
 
     def is_metric_term(self, token: str) -> bool:
-        return fold_text(token) in self._words
+        """True only when the whole token is a complete recognition term, never a word of one."""
+        return fold_text(token) in self._terms
 
     # ---- scopes -------------------------------------------------------
     def scope_terms(self) -> dict[str, tuple[str, ...]]:

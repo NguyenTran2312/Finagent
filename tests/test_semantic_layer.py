@@ -153,6 +153,16 @@ class SemanticLayerTest(unittest.TestCase):
         self.assertTrue(LAYER.is_metric_term("cfo"))
         self.assertFalse(LAYER.is_metric_term("VNM"))
 
+    def test_is_metric_term_is_whole_term_only(self):
+        # A constituent word of a term ("thu" in "doanh thu", "eps" in "eps cơ bản") is no term.
+        for token in ("SAN", "TIN", "VON", "thu", "EPS"):
+            with self.subTest(token=token):
+                self.assertFalse(LAYER.is_metric_term(token))
+        for token in ("LNST", "ROE", "EBIT"):  # complete aliases in the shipped YAML
+            with self.subTest(token=token):
+                self.assertIn(fold_text(token), LAYER._terms)
+                self.assertTrue(LAYER.is_metric_term(token))
+
     def test_scope_equivalence_with_today(self):
         for phrase, expected in TODAY_SCOPES.items():
             with self.subTest(phrase=phrase):

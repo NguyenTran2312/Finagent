@@ -88,7 +88,7 @@ Each was checked against source and data on 2026-11-27 before any change was pro
 | F1 | Bare "doanh thu" is an alias of no tree node. Only `CATALOG_TO_TREE` (`revenue → net_revenue`) makes it work. | `find_by_alias("doanh thu")` is empty for both templates. | Add `doanh thu` as an alias of corporate `net_revenue`. This keeps today's behaviour. |
 | F2 | "LNST hợp nhất" is a catalog metric that maps to `profit_after_tax`. The validator masks metric phrases before it detects scope, so a plan with `scope="consolidated"` for this question is rejected as `invented_scope`. | `validator._facts` applies `_METRIC_PHRASES` before `_SCOPES`. | Scoped aliases (§5.2). |
 | F3 | In the bank template, "lợi nhuận sau thuế thuộc cổ đông công ty mẹ" silently resolves to `profit_after_tax`. The shorter alias is contained in the longer one, and the bank template has no parent-share node. | `find_by_alias(..., "bank") == {"profit_after_tax"}`. | Resolve across all templates, longest alias first. If the winning node does not apply to the template, the match is `inapplicable`, which is terminal: no contained alias and no LLM choice (§5.4, F11). |
-| F4 | "CFO" is a metric alias (`cfo`), but entity detection reports it as an unknown ticker. In the gold run this sent question 406 to `clarify`. | `FINANCE_ACRONYMS` in `entities.py` lacks it. Metric aliases are not consulted. | Tokens that occur in metric aliases are not ticker candidates (§5.5). |
+| F4 | "CFO" is a metric alias (`cfo`), but entity detection reports it as an unknown ticker. In the gold run this sent question 406 to `clarify`. | `FINANCE_ACRONYMS` in `entities.py` lacks it. Metric aliases are not consulted. | A ticker candidate is excluded only when the whole token is a complete metric recognition term (for example CFO, LNST, ROE). A word that only occurs inside a longer term (for example SAN, TIN, VON) stays a candidate (§5.5). F4 amendment (user-approved 2026-11-28). |
 | F5 | Costs are mostly printed positive. In 7–28% of documents (by row) they are printed in parentheses. Six formulas wrap these leaves in `abs()`. Financial expenses are in parentheses in 159 documents, some of which may be genuine reversals. | Count over income-statement table chunks of the corpus. | **No change.** The convention is documented in the YAML header and the new `description` fields. |
 | F6 | The corpus has annual reports only. In the gold set, 13 questions name a date: 12 name 31/12 and one names 30/09/2017 (HSG, which closes its fiscal year on 30/09). In the corpus, 21 documents end their fiscal year on 30/09, 1 on 30/06 and 1 on 31/10; 261 have no parseable end date. Today every date is refused (`_annual`), which caused the false refusals of questions 18 and 118. | `documents.source_text` contains "kết thúc ngày D tháng M". | A date is an annual closing **only when it equals the verified fiscal year-end of that ticker and fiscal year**. Otherwise refuse (§5.3). |
 | F7 | All 24 gold questions that contain "công ty mẹ" use separate statements; all other questions use consolidated statements. The corpus has 929 ticker-years with both scopes, 22 with consolidated only and 19 with separate only. | Gold `gold_documents`; corpus `documents`. | Scope vocabulary moves to YAML with the same terms. The default stays consolidated. A missing scope is refused, never swapped. |
@@ -279,7 +279,7 @@ class SemanticLayer:
     def metric_mentions(self, text) -> tuple[MetricMention, ...]     # id, implied_scope, span; longest first
     def find_metrics(self, text) -> set[str]             # ids of metric_mentions(text)
     def metric_phrase_pattern(self) -> re.Pattern        # for masking metric names (validator)
-    def is_metric_term(self, token) -> bool              # F4
+    def is_metric_term(self, token) -> bool              # F4: whole recognition term only
     def scope_terms(self) -> dict[str, tuple[str, ...]]
     def find_scopes(self, text) -> set[str]              # metric phrases masked first, as today
     def period_support(self, period, ticker, year) -> PeriodSupport
@@ -425,7 +425,9 @@ plan state (R2).
 
       No existing validator check is replaced or removed. Outside the validator, the only
       replacement is `agent._annual`, which becomes `period_support` (§5.3).
-  - `_unknown_entities` drops candidates for which `semantic.is_metric_term` holds (F4).
+  - `_unknown_entities` drops candidates for which `semantic.is_metric_term` holds (F4): the
+    whole folded candidate is a complete recognition term. Registered tickers and the
+    unknown-entity clarification for every other candidate are unchanged (F4 amendment (user-approved 2026-11-28)).
   - `None` means `SemanticLayer.load()` with the default directories, cached once per process. The
     public signatures stay compatible.
 - **Paraphraser**: `QueryParaphraser(..., semantic=None)` passes the layer to the prompt and the
@@ -631,7 +633,8 @@ copies.
 - F1: "doanh thu" maps to corporate `net_revenue`.
 - F2: "LNST hợp nhất" with `scope="consolidated"` is valid.
 - F3: the bank parent-share text is unmapped, not `profit_after_tax`.
-- F4: "CFO" is no unknown entity.
+- F4: "CFO" is no unknown entity. An unregistered code that is only a word of a longer term
+  (for example "Doanh thu SAN năm 2023?") still gives `unknown_entity` (F4 amendment (user-approved 2026-11-28)).
 - F6: with entries `FIT 2015: 12-31` and `HSG 2017: 09-30`:
   - "31/12/2015" for FIT 2015 is supported;
   - "30/09/2017" for HSG 2017 is supported;
