@@ -36,6 +36,7 @@ systems gives the paired comparison (exact McNemar test). Outputs (with --out-di
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sqlite3
@@ -322,18 +323,36 @@ class RunIdentity:
     commit: str | None
 
 
-def _sidecar(path: Path) -> tuple[bool, str | None]:
-    """``(official, commit)`` from the run's manifest sidecar; ``(False, None)`` when there is none."""
+def _manifest_id(manifest) -> str:
+    """The runner's ``manifest_id`` formula (src/agent/experiment.py), kept here to stay stdlib-only."""
+    canonical = json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _sidecar(path: Path, record_manifest_id, fingerprint: str | None) -> tuple[bool, str | None]:
+    """``(official, commit)`` from the run's manifest sidecar; ``(False, None)`` when there is none.
+
+    The sidecar must be the manifest of these records (same manifest id, same semantic fingerprint);
+    otherwise the run is refused, never downgraded.
+    """
     sidecar = path.with_name(path.name + ".manifest.json")
     if not sidecar.is_file():
         return False, None
     try:
         manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+        computed = _manifest_id(manifest)
+        recorded = (manifest.get("semantic") or {}).get("fingerprint")
         code = manifest.get("code") or {}
-        commit = code.get("commit")
-        return code.get("official") is True, commit if isinstance(commit, str) else None
+        official, commit = code.get("official") is True, code.get("commit")
     except (OSError, ValueError, AttributeError):
         raise ValueError(f"{sidecar}: unreadable manifest") from None
+    if computed != record_manifest_id:
+        raise SystemExit(f"{sidecar}: manifest id {computed} differs from the records' manifest id "
+                         f"{record_manifest_id}")
+    if recorded != fingerprint:
+        raise SystemExit(f"{sidecar}: semantic fingerprint {recorded} differs from the records' "
+                         f"fingerprint {fingerprint}")
+    return official, commit if isinstance(commit, str) else None
 
 
 def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict], RunIdentity]:
@@ -350,8 +369,9 @@ def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict], R
     if len(fingerprints) != 1:
         raise SystemExit(f"{path}: records carry several semantic fingerprints "
                          f"{sorted(map(str, fingerprints))}")
-    official, commit = _sidecar(path)
-    identity = RunIdentity(path, fingerprints.pop(), official, commit)
+    fingerprint = fingerprints.pop()
+    official, commit = _sidecar(path, next(iter(manifests)), fingerprint)
+    identity = RunIdentity(path, fingerprint, official, commit)
     by_id: dict[str, dict] = {}
     for record in records:
         key = str(record["id"])

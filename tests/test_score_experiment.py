@@ -12,7 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal as D
 from pathlib import Path
 
-from src.agent.experiment import experiment_config, run_record
+from src.agent.experiment import experiment_config, manifest_id, run_record
 from src.agent.types import AgentRun
 from src.calculation import Answer, Dimension, FactSource, Quantity
 
@@ -412,10 +412,19 @@ def summary_row(planner=None, **extra):
 class FingerprintAndTokensTest(unittest.TestCase):
     setUp, write, main = LoadAndMainTest.setUp, LoadAndMainTest.write, LoadAndMainTest.main
 
-    def sidecar(self, run, official=True, commit="c" * 40, fingerprint="f" * 64):
+    def sidecar(self, run, official=True, commit="c" * 40, fingerprint="f" * 64, bind=True):
+        """Write the sidecar; ``bind`` stamps its real manifest id on the run's records."""
         manifest = {"code": {"commit": commit, "dirty": False, "untracked": False, "official": official},
                     "semantic": {"fingerprint": fingerprint, "version": 1, "vocabulary_chars": 1}}
+        self.write_manifest(run, manifest, bind)
+
+    def write_manifest(self, run, manifest, bind=True):
         run.with_name(run.name + ".manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        if bind:
+            rows = [json.loads(line) for line in run.read_text(encoding="utf-8").splitlines() if line.strip()]
+            for row in rows:
+                row["manifest_id"] = manifest_id(manifest)
+            run.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
 
     def two_records(self, **kw):
         return [record(1, answer=money(208253201298), **kw), record(2, answer=ratio("0.2134"), **kw)]
@@ -472,6 +481,68 @@ class FingerprintAndTokensTest(unittest.TestCase):
         self.sidecar(run)
         _, _, identity = score.load_run(run, golds)
         self.assertEqual((identity.official, identity.commit, identity.path), (True, "c" * 40, run))
+
+    def test_sidecar_matching_records_gives_label(self):
+        golds = score.load_gold(self.gold)
+        for official, label in ((False, "exploratory"), (True, "official")):
+            with self.subTest(official=official):
+                run = self.write(f"m{official}.jsonl", self.two_records(fingerprint="f" * 64))
+                self.sidecar(run, official=official)
+                _, _, identity = score.load_run(run, golds)
+                self.assertEqual(score.run_label([identity]), label)
+
+    def test_sidecar_fingerprint_differs_from_records_refused(self):
+        run = self.write("r1.jsonl", self.two_records(fingerprint="a" * 64))
+        self.sidecar(run, fingerprint="b" * 64)
+        with self.assertRaises(SystemExit) as caught:
+            score.load_run(run, score.load_gold(self.gold))
+        message = str(caught.exception.code)
+        for text in ("r1.jsonl.manifest.json", "a" * 64, "b" * 64):
+            self.assertIn(text, message)
+
+    def test_sidecar_of_another_run_refused(self):
+        run = self.write("r1.jsonl", self.two_records(fingerprint="f" * 64, manifest="m-other"))
+        self.sidecar(run, bind=False)
+        manifest = json.loads(run.with_name(run.name + ".manifest.json").read_text(encoding="utf-8"))
+        with self.assertRaises(SystemExit) as caught:
+            score.load_run(run, score.load_gold(self.gold))
+        message = str(caught.exception.code)
+        for text in ("r1.jsonl.manifest.json", "m-other", manifest_id(manifest)):
+            self.assertIn(text, message)
+
+    def test_stale_official_sidecar_on_exploratory_records_refused(self):
+        run = self.write("r1.jsonl", self.two_records(fingerprint="f" * 64))
+        self.sidecar(run, official=False)  # records now carry the exploratory manifest id
+        self.sidecar(run, official=True, bind=False)  # the sidecar is later replaced by an official one
+        with self.assertRaises(SystemExit):
+            score.load_run(run, score.load_gold(self.gold))
+
+    def test_records_without_manifest_id_next_to_sidecar_refused(self):
+        run = self.write("r1.jsonl", self.two_records(fingerprint="f" * 64))
+        rows = [json.loads(line) for line in run.read_text(encoding="utf-8").splitlines()]
+        for row in rows:
+            del row["manifest_id"]
+        run.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        self.sidecar(run, bind=False)
+        with self.assertRaises(SystemExit):
+            score.load_run(run, score.load_gold(self.gold))
+
+    def test_legacy_records_without_sidecar_score_as_before(self):
+        run = self.write("r1.jsonl", self.two_records())
+        _, _, identity = score.load_run(run, score.load_gold(self.gold))
+        self.assertEqual((identity.fingerprint, identity.official, identity.commit), (None, False, None))
+        self.assertEqual(score.check_fingerprints([identity]), "semantic identity not recorded")
+
+    def test_legacy_shaped_sidecar_is_accepted(self):
+        run = self.write("r1.jsonl", self.two_records())
+        manifest = {"manifest_version": 1, "code": {"commit": "c" * 40, "dirty": True}}
+        self.write_manifest(run, manifest)
+        _, _, identity = score.load_run(run, score.load_gold(self.gold))
+        self.assertEqual((identity.fingerprint, identity.official, identity.commit), (None, False, "c" * 40))
+
+    def test_identity_function_equals_runner_manifest_id(self):
+        sample = {"code": {"commit": "c" * 40, "official": True}, "semantic": {"fingerprint": "é"}, "n": [1, 2]}
+        self.assertEqual(score._manifest_id(sample), manifest_id(sample))
 
     def test_official_label(self):
         I = score.RunIdentity

@@ -47,7 +47,7 @@ def _end_dates(text: str) -> list[tuple[int, str]]:
     for m in END_DATE_RE.finditer(fold_text(text)):
         day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
         try:
-            date(2000, month, day)  # leap year, so 02-29 is accepted
+            date(year, month, day)  # 02-29 is valid only in a leap year
         except ValueError:
             continue
         found.append((year, f"{month:02d}-{day:02d}"))

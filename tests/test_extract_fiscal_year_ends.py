@@ -86,6 +86,22 @@ class ExtractFiscalYearEndsTest(unittest.TestCase):
         self.assertEqual(load_fiscal_year_ends(out),
                          {"FIT": {2015: (12, 31)}, "HSG": {2017: (9, 30)}})
 
+    def test_leap_year_end_is_valid(self):
+        self._build([("LLL", 2016, "cho năm tài chính kết thúc ngày 29 tháng 2 năm 2016")])
+        entries, _ = fye.extract(self.db)
+        self.assertEqual(entries["LLL"], {2016: "02-29"})
+
+    def test_non_leap_feb_29_is_unparseable(self):
+        self._build([("NNN", 2017, "cho năm tài chính kết thúc ngày 29 tháng 2 năm 2017")])
+        entries, report = fye.extract(self.db)
+        self.assertNotIn("NNN", entries)
+        self.assertTrue(any("NNN" in l and "no parseable end date" in l for l in report))
+
+    def test_ordinary_valid_date(self):
+        self._build([("OOO", 2018, "cho năm tài chính kết thúc ngày 30 tháng 6 năm 2018")])
+        entries, _ = fye.extract(self.db)
+        self.assertEqual(entries["OOO"], {2018: "06-30"})
+
     def test_database_opened_read_only(self):
         self._build()
         before = os.stat(self.db).st_mtime_ns
