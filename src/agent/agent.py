@@ -20,6 +20,7 @@ from src.extraction.llm_fallback import LlmCellLocator, PointerAnswer
 from src.extraction.templates import TickerTemplates
 from src.preprocess.cleaner import fold_text
 from src.query_paraphrase.schemas import QATurn, QueryPlan
+from src.semantic import SemanticLayer
 
 # Folded words of a full-year period; anything else in Subquery.period is a sub-annual period.
 _ANNUAL_WORDS = frozenset({"nam", "ca", "tron", "tai", "chinh", "fy", "full", "fiscal", "year", "annual"})
@@ -61,7 +62,14 @@ class ReasoningAgent:
         extractor_factory: Callable[[CellLocator | None], LeafExtractor],
         llm: CountingLlm,
         config: AgentConfig = AgentConfig(),
+        *,
+        semantic: SemanticLayer | None = None,
     ):
+        if semantic is None:
+            semantic = SemanticLayer.load(templates=templates)
+        elif tree is not semantic.tree or templates is not semantic.templates:
+            raise ValueError("tree and templates must be those of the semantic layer")
+        self._semantic = semantic
         self._paraphraser = paraphraser
         self._tree = tree
         self._templates = templates
@@ -104,7 +112,7 @@ class ReasoningAgent:
     def _answer(self, question: str, qa_history, emit,
                 evidence: list[LeafLog]) -> tuple[Answer, tuple[FactSource, ...]]:
         plan = self._plan(question, qa_history, emit)
-        mappings, tree = map_metrics(plan, self._tree, self._templates, self._llm)
+        mappings, tree = map_metrics(plan, self._semantic, self._llm)
         emit("metrics", metrics_data(mappings))
         unmapped = [sq for sq, m in zip(plan.subqueries, mappings) if m.node_id is None]
         if unmapped:

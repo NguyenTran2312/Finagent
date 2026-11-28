@@ -64,7 +64,7 @@ class ReasoningAgentTest(unittest.TestCase):
         self.assertSingleAnswerEvent(run)
         self.assertEqual(run.events[-1].data["sources"], [f"{source.row_label} — VJC23C, trang {source.page}"])
         self.assertEqual(run.events[1].data["mappings"],
-                         [{"subquery_id": "q1", "node_id": "interest_expense", "how": "alias"}])
+                         [{"subquery_id": "q1", "node_id": "interest_expense", "how": "catalog"}])
         self.assertEqual([(l["leaf_id"], l["outcome"]) for l in run.events[2].data["leaves"]],
                          [("interest_expense", "Found")])
 

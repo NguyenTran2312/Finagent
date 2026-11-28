@@ -9,31 +9,20 @@ from pydantic import BaseModel
 
 from src.agent.llm import StructuredLlm
 from src.calculation.metric_tree import MetricTree, Template
-from src.calculation.proposals import validate_proposal
 from src.extraction.templates import TickerTemplates
 from src.query_paraphrase.schemas import QueryPlan
-
-CATALOG_TO_TREE: dict[str, str] = {
-    "revenue": "net_revenue",
-    "net_revenue": "net_revenue",
-    "profit_before_tax": "profit_before_tax",
-    "profit_after_tax": "profit_after_tax",
-    "consolidated_profit_after_tax": "profit_after_tax",
-    "profit_after_tax_parent_share": "profit_after_tax_parent_share",
-}
-
+from src.semantic import SemanticLayer
 
 @dataclass(frozen=True)
 class MetricMapping:
     subquery_id: str
     node_id: str | None
-    how: Literal["catalog", "alias", "llm", "proposal", "unmapped"]
+    how: Literal["catalog", "alias", "llm", "inapplicable", "unmapped"]
 
 
 class MetricChoice(BaseModel):
     subquery_id: str
     node_id: str | None = None
-    proposal: dict | None = None
 
 
 class MetricChoices(BaseModel):
@@ -52,13 +41,12 @@ def _node_listing(tree: MetricTree, template: Template) -> list[str]:
 
 
 def _prompt(tree: MetricTree, pending: list[tuple]) -> str:
-    out = ["Map each subquery to one metric node id, or propose a new derived metric, or null.",
-           "Reply as choices: subquery_id plus node_id (an id listed for its template) "
-           "or proposal (id, label_vi, aliases, templates, dimension, formulas).",
+    out = ["Map each subquery to one metric node id, or null.",
+           "Reply as choices: subquery_id plus node_id (an id listed for its template).",
            "Quy tắc khớp chính xác: chỉ chọn một node khi nó là đúng cùng một khoản mục/chỉ tiêu "
            "với nội dung truy vấn con. Nếu nội dung là thành phần, dòng con, phần chi tiết hoặc "
-           "thuyết minh của một node (hoặc rộng hơn mọi node), trả null cho cả node_id và "
-           "proposal, không chọn node cha. Ví dụ: \"Lãi tiền gửi\" chỉ là một khoản trong "
+           "thuyết minh của một node (hoặc rộng hơn mọi node), trả null cho node_id, "
+           "không chọn node cha. Ví dụ: \"Lãi tiền gửi\" chỉ là một khoản trong "
            "doanh thu hoạt động tài chính, không phải toàn bộ financial_income, nên trả null."]
     for template in ("corporate", "bank"):
         if any(t == template for _, t in pending):
@@ -70,24 +58,30 @@ def _prompt(tree: MetricTree, pending: list[tuple]) -> str:
     return "\n".join(out)
 
 
-def map_metrics(plan: QueryPlan, tree: MetricTree, templates: TickerTemplates,
+def map_metrics(plan: QueryPlan, semantic: SemanticLayer,
                 llm: StructuredLlm) -> tuple[tuple[MetricMapping, ...], MetricTree]:
+    tree = semantic.tree
     results: dict[str, MetricMapping] = {}
-    pending: list[tuple] = []  # (subquery, template)
+    pending: list[tuple] = []  # (subquery, template): unrecognized by id and by text
     for sq in plan.subqueries:
-        template = _template_for(templates, sq.ticker)
-        target = CATALOG_TO_TREE.get(sq.metric) if sq.metric else None
-        if target is not None and tree.applies(target, template):
-            results[sq.id] = MetricMapping(sq.id, target, "catalog")
-            continue
-        if sq.metric_text:
-            ids = tree.find_by_alias(sq.metric_text, template)
-            if len(ids) == 1:
-                (node_id,) = ids
-                if tree.applies(node_id, template):
-                    results[sq.id] = MetricMapping(sq.id, node_id, "alias")
-                    continue
-        pending.append((sq, template))
+        template = _template_for(semantic.templates, sq.ticker)
+        decided = None
+        if sq.metric:
+            match = semantic.resolve_id(sq.metric, template)
+            if match.status == "matched":
+                decided = MetricMapping(sq.id, match.node_id, "catalog")
+            elif match.status == "inapplicable":
+                decided = MetricMapping(sq.id, None, "inapplicable")
+        if decided is None and sq.metric_text:
+            match = semantic.resolve_metric(sq.metric_text, template)
+            if match.status == "matched":
+                decided = MetricMapping(sq.id, match.node_id, "alias")
+            elif match.status == "inapplicable":
+                decided = MetricMapping(sq.id, None, "inapplicable")
+        if decided is not None:
+            results[sq.id] = decided
+        else:
+            pending.append((sq, template))
 
     if pending:
         reply = llm(_prompt(tree, pending), MetricChoices)
@@ -95,13 +89,7 @@ def map_metrics(plan: QueryPlan, tree: MetricTree, templates: TickerTemplates,
         for sq, template in pending:
             choice = choices.get(sq.id)
             mapping = MetricMapping(sq.id, None, "unmapped")
-            if choice is not None and choice.node_id is not None:
-                if tree.applies(choice.node_id, template):
-                    mapping = MetricMapping(sq.id, choice.node_id, "llm")
-            elif choice is not None and choice.proposal is not None:
-                checked = validate_proposal(tree, choice.proposal, template)
-                if checked.accepted:
-                    tree = checked.tree
-                    mapping = MetricMapping(sq.id, str(choice.proposal["id"]), "proposal")
+            if choice is not None and choice.node_id is not None and tree.applies(choice.node_id, template):
+                mapping = MetricMapping(sq.id, choice.node_id, "llm")
             results[sq.id] = mapping
     return tuple(results[sq.id] for sq in plan.subqueries), tree
