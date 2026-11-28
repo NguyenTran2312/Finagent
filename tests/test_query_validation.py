@@ -961,6 +961,12 @@ class F10DateTests(ValidationTestCase):
                 question = f"Tổng tài sản của HSG tại ngày {written} là bao nhiêu?"
                 self.assertIn("missing_period", self.codes(self.check(question)))
 
+    def test_worded_date_day_is_no_duration(self):
+        # CP2 review finding 2: "6 tháng 9" is 6 September, not a 6-month period.
+        question = "Tổng tài sản của HSG tại ngày 6 tháng 9 năm 2017 là bao nhiêu?"
+        self.assertValid(self.check(question, period="06/09/2017",
+                                    search="Tổng tài sản HSG 2017"))
+
 
 if __name__ == "__main__":
     unittest.main()

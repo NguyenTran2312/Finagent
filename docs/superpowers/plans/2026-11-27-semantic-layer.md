@@ -1069,15 +1069,33 @@ silently dropped. The context-check migration table is implemented exactly.
     if no follow-up marker, or _states_period(...): return []
     P(t) = _facts(history[t].question)["period"]  for retained t
     refs(sq) = set(sq.context_refs.values()) & history.keys()
+    R(sq) = {t in refs(sq) : P(t) non-empty}      # referenced through ANY context field
+    P(u) = {} for a turn u outside the retained history
     if no subquery has refs and any P(t) non-empty:  CLARIFY unresolved_period_context (no sid)
-    for sq with refs and "period" not in sq.context_refs:
-        if any(P(t) for t in refs(sq)):          # whatever sq.period holds, null or not
+    for sq with R(sq) non-empty:
+        p = sq.context_refs.get("period")
+        if p is None:                                  # whatever sq.period holds, null or not
             CLARIFY unresolved_period_context (sid)
-    for each t with P(t) that some sq references through context_refs["period"]:
-        carriers = those sqs whose period is not None
+        elif sq.period is not None and any(P(t) != P(p) for t in R(sq)):
+            CLARIFY unresolved_period_context (sid)    # the inherited turn's period is not
+                                                       # every referenced turn's period
+    for each t with P(t) that some sq references (any field):
+        carriers = sqs with t in R(sq), p = sq.context_refs.get("period") not None,
+                   P(p) == P(t) and sq.period not None
         if carriers and P(t) - union(_values(sq)["period"] for sq in carriers):
             CLARIFY unresolved_period_context (no sid)
     ```
+
+  - **Correction (user-authorized 2026-11-28, CP2 review finding 1).** The pseudocode above
+    replaces the first version, which checked only turns referenced through
+    `context_refs["period"]`. With it, a period reference to one turn silently satisfied another
+    referenced turn: `context_refs={"metric": 0, "period": 1}` with a quarter in turn 0, no
+    period in turn 1 and `period="năm 2023"` was `valid`, so the referenced quarter became an
+    annual plan. Spec §5.5 counts a turn as referenced "for any field" and requires "the subquery
+    must inherit it", so every referenced turn with period facts is checked. A period reference to
+    another turn satisfies it only when that turn states the same period facts. A subquery with
+    `context_refs["period"]` set and a null `period` is still left to `context_ref_unused`
+    (INVALID), so no `unresolved_period_context` is added on top of it.
 
   - **A non-null period does not exempt a subquery** (review R4, finding 2). In both loops, a
     `period` with no recognized label counts as keeping nothing. Examples are "năm 2023" or "cả

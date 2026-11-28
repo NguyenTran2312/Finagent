@@ -220,7 +220,8 @@ def _facts(text: str, registry: EntityRegistry, semantic: SemanticLayer) -> dict
             "year": set(refine_question(text, set(), default_scope=None)["years"]),
             "metric": semantic.find_metrics(text),
             "scope": _scopes(text, semantic),
-            "period": _labels(folded, _PERIODS) | date_labels(text),
+            # Dates are masked first: "ngày 6 tháng 9" is no 6-month period.
+            "period": _labels(fold_text(mask_dates(text)), _PERIODS) | date_labels(text),
             "unit": _labels(_norm(text), _UNITS)}
 
 
@@ -239,6 +240,10 @@ def _bare_follow_up(question: str, registry: EntityRegistry, semantic: SemanticL
     text = _norm(_mask_weak_tickers(question, registry))
     for pattern in (_FOLLOW_UP, *(pattern for _, pattern in _UNITS)):
         text = pattern.sub(" ", text)
+
+    def connector(match):  # "ngày" only when a recognized date span starts right after it
+        return " " if mask_dates(text[match.end():])[:1] == " " else match.group()
+    text = re.sub(r"(?<!\w)ng[àa]y\s+(?=\d)", connector, text)
     # Dates are masked before folding, which removes their separators. A masked span is one
     # space and folding is stable, so the spans below index this string.
     folded = fold_text(mask_dates(text))
@@ -273,8 +278,8 @@ def _values(sq) -> dict[str, set]:
             "year": {sq.year} if sq.year is not None else set(),
             "metric": {sq.metric} if sq.metric else set(),
             "scope": {sq.scope} if sq.scope else set(),
-            "period": (_labels(fold_text(sq.period), _PERIODS) | date_labels(sq.period)
-                       if sq.period else set()),
+            "period": (_labels(fold_text(mask_dates(sq.period)), _PERIODS)
+                       | date_labels(sq.period) if sq.period else set()),
             "unit": _labels(_norm(sq.unit), _UNITS) if sq.unit else set()}
 
 
@@ -466,25 +471,35 @@ def _subquery_issues(plan, question, facts, history, registry, semantic, *, stat
 
 def _period_context_issues(plan, question, facts, history, registry, semantic, *,
                            states_period):
-    """A follow-up that states no period keeps the periods of the turns it references
-    (spec 5.5 R2). A period with no recognized label ("năm 2023") keeps nothing."""
+    """A follow-up that states no period keeps the periods of the turns it references through
+    any context field (spec 5.5 R2). A period with no recognized label ("năm 2023") keeps
+    nothing; a period ref with a null period is left to context_ref_unused."""
     if not _FOLLOW_UP.search(_norm(question)) or states_period:
         return []
     periods = {t: _facts(history[t].question, registry, semantic)["period"] for t in history}
     refs = {sq.id: set(sq.context_refs.values()) & history.keys() for sq in plan.subqueries}
+    with_period = {sq.id: {t for t in refs[sq.id] if periods[t]} for sq in plan.subqueries}
     issues = []
     if not any(refs.values()) and any(periods.values()):
         issues.append(_issue(CLARIFY, "unresolved_period_context", "follow-up states no period "
                              "and references no turn, but the history states one"))
     for sq in plan.subqueries:
-        if refs[sq.id] and "period" not in sq.context_refs and any(
-                periods[t] for t in refs[sq.id]):
+        if not with_period[sq.id]:
+            continue
+        source = sq.context_refs.get("period")
+        inherited = periods.get(source, set())  # a turn outside the window has no period
+        if source is None:
             issues.append(_issue(CLARIFY, "unresolved_period_context", "a referenced turn "
                                  "states a period that is neither stated nor inherited", sq.id))
-    for t in sorted({sq.context_refs["period"] for sq in plan.subqueries
-                     if "period" in sq.context_refs} & history.keys()):
+        elif sq.period is not None and any(periods[t] != inherited
+                                           for t in with_period[sq.id]):
+            issues.append(_issue(CLARIFY, "unresolved_period_context", f"period inherited from "
+                                 f"turn {source} differs from a referenced turn's period", sq.id))
+    for t in sorted(set().union(*with_period.values())):
         carriers = [sq for sq in plan.subqueries
-                    if sq.context_refs.get("period") == t and sq.period is not None]
+                    if t in with_period[sq.id] and sq.period is not None
+                    and sq.context_refs.get("period") is not None
+                    and periods.get(sq.context_refs["period"], set()) == periods[t]]
         kept = set().union(*(_values(sq)["period"] for sq in carriers))
         if carriers and periods[t] - kept:
             issues.append(_issue(CLARIFY, "unresolved_period_context", f"period of turn {t} "
