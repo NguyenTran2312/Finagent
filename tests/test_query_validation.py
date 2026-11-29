@@ -11,7 +11,9 @@ from src.calculation.metric_tree import TEMPLATES, MetricTree
 from src.preprocess.cleaner import fold_text
 from src.query_paraphrase.entities import EntityRegistry
 from src.query_paraphrase.schemas import QATurn, QueryPlan, Subquery
-from src.query_paraphrase.validator import _facts, prepare_history, validate_plan
+from src.query_paraphrase.paraphraser import QueryParaphraser
+from src.query_paraphrase.validator import (AcceptedContext, _facts, _validated, accepted_context,
+                                            prepare_history, validate_plan)
 from src.semantic import default_layer
 
 
@@ -966,6 +968,133 @@ class F10DateTests(ValidationTestCase):
         question = "Tổng tài sản của HSG tại ngày 6 tháng 9 năm 2017 là bao nhiêu?"
         self.assertValid(self.check(question, period="06/09/2017",
                                     search="Tổng tài sản HSG 2017"))
+
+
+
+KW = dict(registry=REGISTRY, settings=SETTINGS, semantic=LAYER)
+FACT_KEYS = {"ticker", "ticker_support", "year", "metric", "scope", "period", "unit"}
+INTEREST = dict(metric="interest_expense", metric_text="chi phí lãi vay")
+
+
+class AcceptedContextTests(ValidationTestCase):
+    """S6: the context the validator accepted for a valid plan; no rule of its own."""
+    HISTORY = [QATurn(question="Chi phí lãi vay VJC năm 2023 là bao nhiêu?")]
+
+    def accepted(self, question, history, **fields):
+        raw = plan(question, sq(**fields))
+        self.assertValid(run(raw, question, history))
+        ctx = accepted_context(raw, question, history, **KW)
+        self.assertIsInstance(ctx, AcceptedContext)
+        return ctx
+
+    def test_explicit_context_ref_ticker_is_accepted(self):
+        ctx = self.accepted("Còn công ty đó năm 2022 thì sao?", self.HISTORY, ticker="VJC", year=2022,
+                            refs={"ticker": 0, "metric": 0}, **INTEREST)
+        self.assertEqual(ctx.inherited[("ticker", 0)], frozenset({"VJC"}))
+        self.assertEqual(dict(ctx.inherited), {("ticker", 0): frozenset({"VJC"}),
+                                               ("metric", 0): frozenset({"interest_expense"})})
+        self.assertEqual(ctx.facts["year"], frozenset({2022}))
+
+    def test_bare_follow_up_inherits_the_metric(self):
+        ctx = self.accepted("Còn HPG thì sao?", self.HISTORY, ticker="HPG", year=2023,
+                            refs={"metric": 0, "year": 0}, **INTEREST)
+        self.assertEqual(ctx.inherited[("metric", 0)], frozenset({"interest_expense"}))
+        self.assertEqual(dict(ctx.inherited), {("metric", 0): frozenset({"interest_expense"}),
+                                               ("year", 0): frozenset({2023})})
+        self.assertEqual(ctx.facts["ticker"], frozenset({"HPG"}))
+
+    def test_unsupported_context_returns_none(self):
+        question = "Chi phí lãi vay năm 2023 là bao nhiêu?"
+        raw = plan(question, sq(ticker="VJC", year=2023, refs={"ticker": 0}, **INTEREST))
+        self.assertClarify(run(raw, question, self.HISTORY), "unsupported_context")
+        self.assertIsNone(accepted_context(raw, question, self.HISTORY, **KW))
+
+    def test_ambiguous_context_returns_none(self):
+        question = "Còn năm 2023 của công ty đó?"
+        both = [QATurn(question="Chi phí lãi vay VJC và HPG năm 2022?")]
+        raw = plan(question, sq(ticker="VJC", year=2023, refs={"ticker": 0, "metric": 0}, **INTEREST))
+        self.assertClarify(run(raw, question, both), "ambiguous_context")
+        self.assertIsNone(accepted_context(raw, question, both, **KW))
+
+    def test_invalid_plans_return_none(self):
+        question = "Chi phí lãi vay VJC năm 2023 là bao nhiêu?"
+        for raw in ("{not json", plan(question, sq(ticker="VJC", year=2022, **INTEREST))):
+            with self.subTest(raw=str(raw)[:40]):
+                self.assertEqual(run(raw, question, self.HISTORY).status, "invalid")
+                self.assertIsNone(accepted_context(raw, question, self.HISTORY, **KW))
+
+    def test_unreferenced_history_contributes_nothing(self):
+        question = "Chi phí lãi vay HPG năm 2022 là bao nhiêu?"
+        ctx = self.accepted(question, self.HISTORY, ticker="HPG", year=2022, **INTEREST)
+        self.assertEqual(dict(ctx.inherited), {})
+        self.assertEqual(set(ctx.facts), FACT_KEYS)
+        self.assertEqual(dict(ctx.facts),
+                         {key: frozenset(value) for key, value in _facts(question, REGISTRY, LAYER).items()})
+
+    def test_context_is_read_only(self):
+        ctx = self.accepted("Còn HPG thì sao?", self.HISTORY, ticker="HPG", year=2023,
+                            refs={"metric": 0, "year": 0}, **INTEREST)
+        with self.assertRaises(TypeError):
+            ctx.inherited[("ticker", 0)] = frozenset({"VJC"})
+        with self.assertRaises(TypeError):
+            ctx.facts["year"] = frozenset()
+        self.assertTrue(all(isinstance(v, frozenset) for v in (*ctx.facts.values(), *ctx.inherited.values())))
+
+    def test_caller_errors_still_raise(self):
+        raw = plan(Q_VJC, sq(ticker="VJC", year=2023, metric="net_revenue"))
+        for question, history in (("", None), (Q_VJC, ["Doanh thu?"])):
+            with self.subTest(question=question, history=history), self.assertRaises(ValueError):
+                accepted_context(raw, question, history, **KW)
+
+    def test_paraphraser_delegates_with_its_own_layer_and_settings(self):
+        def no_llm(prompt):
+            raise AssertionError("accepted_context makes no LLM call")
+
+        paraphraser = QueryParaphraser(no_llm, semantic=LAYER, settings=SETTINGS)
+        question = "Còn HPG thì sao?"
+        raw = plan(question, sq(ticker="HPG", year=2023, refs={"metric": 0, "year": 0}, **INTEREST))
+        result = run(raw, question, self.HISTORY)
+        self.assertValid(result)
+        self.assertEqual(paraphraser.accepted_context(question, self.HISTORY, result.plan),
+                         accepted_context(raw, question, self.HISTORY, **KW))
+        unsupported = "Chi phí lãi vay năm 2023 là bao nhiêu?"
+        bad = QueryPlan.model_validate(plan(unsupported, sq(ticker="VJC", year=2023, refs={"ticker": 0},
+                                                           **INTEREST)))
+        self.assertIsNone(paraphraser.accepted_context(unsupported, self.HISTORY, bad))
+
+    def test_validate_plan_is_the_first_element_of_validated(self):
+        previous = [QATurn(question="Doanh thu VJC năm 2022 là bao nhiêu?", answer="Khoảng 40.000 tỷ đồng.")]
+        both = [QATurn(question="Doanh thu VJC và HPG năm 2022?")]
+        follow, of_that = "Còn năm 2023?", "Còn năm 2023 của công ty đó?"
+        stated_only = "Doanh thu năm 2023 là bao nhiêu?"
+        unknown = "Doanh thu XYZQ năm 2023?"
+        conflict = "Doanh thu hợp nhất VJC năm 2023 theo báo cáo riêng?"
+        cases = [
+            ("{not json", Q_VJC, None),
+            ({"original_question": Q_VJC}, Q_VJC, None),
+            (plan(Q_VJC, sq(ticker="VJC", year=2023, metric="net_revenue")), Q_VJC, None),
+            (plan(Q_VJC, sq(ticker="VJC", year=2022, metric="net_revenue")), Q_VJC, None),
+            (plan(unknown, sq(year=2023, metric="net_revenue")), unknown, None),
+            (plan(conflict, sq(ticker="VJC", year=2023, metric="net_revenue", scope="consolidated")),
+             conflict, None),
+            (plan(follow, sq(ticker="VJC", year=2023, metric="net_revenue", refs={"ticker": 0, "metric": 0})),
+             follow, previous),
+            (plan(follow, sq(ticker="VJC", year=2023, metric="net_revenue")), follow, previous),
+            (plan(follow, sq(ticker="VJC", year=2023, metric="net_revenue", refs={"ticker": 0, "metric": 6})),
+             follow, previous),
+            (plan(of_that, sq(ticker="VJC", year=2023, metric="net_revenue", refs={"ticker": 0, "metric": 0})),
+             of_that, both),
+            (plan(stated_only, sq(ticker="VJC", year=2023, metric="net_revenue", refs={"ticker": 0})),
+             stated_only, previous),
+        ]
+        statuses = set()
+        for raw, question, history in cases:
+            with self.subTest(question=question, raw=str(raw)[:60]):
+                validated = _validated(raw, question, history, **KW)
+                self.assertEqual(len(validated), 3)
+                self.assertEqual(validate_plan(raw, question, history, **KW), validated[0])
+                statuses.add(validated[0].status)
+        self.assertEqual(statuses, {"valid", "invalid", "needs_clarification"})
 
 
 if __name__ == "__main__":
