@@ -9,7 +9,7 @@ from src.agent.types import DataNeed, LeafLog, Scope
 from src.calculation.facts import Fact, FactSet
 from src.calculation.metric_tree import LeafDef, LeafRequest, MetricTree, Template
 from src.extraction.extractor import CellLocator, LeafExtractor, LocatorResult
-from src.extraction.outcomes import Found, Outcome
+from src.extraction.outcomes import Found, NotFound, Outcome
 from src.extraction.table_view import SourceRole, TableView
 from src.extraction.templates import TickerTemplates
 
@@ -157,13 +157,17 @@ def _leaf_log(outcome: Outcome, ticker: str, scope: Scope, skipped: set[tuple[st
     reason = getattr(outcome, "reason", None)
     tool = "extractor"
     value = chunk_id = doc_id = page = row_label = None
+    warnings: tuple[str, ...] = ()
     if isinstance(outcome, Found):
         fact = outcome.extracted.fact
         value, source = fact.value.value, fact.source
         chunk_id, doc_id, page, row_label = source.chunk_id, source.doc_id, source.page, source.row_label
+        warnings = outcome.extracted.warnings
         if outcome.extracted.method == "llm_located":
             tool = "locator"
-    elif name == "NotFound" and (request.metric_id, request.year) in skipped:
-        tool = "locator_skipped"
+    elif isinstance(outcome, NotFound):
+        warnings = outcome.warnings
+        if (request.metric_id, request.year) in skipped:
+            tool = "locator_skipped"
     return LeafLog(request.metric_id, ticker, request.year, scope, name, reason, value, chunk_id, doc_id, page,
-                   row_label, tool)
+                   row_label, tool, warnings)

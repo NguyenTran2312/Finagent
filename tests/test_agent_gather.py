@@ -1,10 +1,14 @@
+import dataclasses
+import json
 import unittest
 from decimal import Decimal as D
 
+from src.agent.experiment import experiment_config, run_record
 from src.agent.gather import CappedLocator, Gatherer
-from src.agent.types import DataNeed
+from src.agent.types import AgentRun, DataNeed, LeafLog
 from src.calculation.facts import FactKey
 from src.extraction.extractor import LeafExtractor, LocatorResult
+from src.extraction.llm_fallback import LlmCellLocator
 from tests.test_extraction_extractor import (
     StubLocator,
     default_store,
@@ -111,6 +115,58 @@ class GatherTest(unittest.TestCase):
         g = gatherer(store, stub)
         (log,) = g.gather([DataNeed("interest_expense", "VJC", 2023)])
         self.assertEqual((log.outcome, log.tool), ("Found", "locator"))
+
+
+class LeafLogWarningsTest(unittest.TestCase):
+    """S2: a LeafLog carries its outcome's warnings; records keep their evidence fields."""
+
+    def test_leaf_log_carries_outcome_warnings(self):
+        def timeout(prompt):
+            raise TimeoutError("secret")
+
+        store = store_of((doc("VJC23C", 2023), [is_table("VJC23C", is_rows(2023, interest=False))]))
+        g = gatherer(store, LlmCellLocator(timeout))
+        (log,) = g.gather([DataNeed("interest_expense", "VJC", 2023)])
+        self.assertEqual((log.outcome, log.tool), ("NotFound", "extractor"))
+        self.assertIn("llm_fallback_error:TimeoutError", log.warnings)
+        self.assertNotIn("secret", " ".join(log.warnings))
+
+    def test_found_from_next_year_report_keeps_its_warning(self):
+        store = store_of((doc("VJC24C", 2024), [is_table("VJC24C", is_rows(2024, "(9)", "(1.383.641.245.573)"))]))
+        g = gatherer(store)
+        (found_log,) = g.gather([DataNeed("interest_expense", "VJC", 2023)])
+        self.assertEqual((found_log.outcome, found_log.doc_id), ("Found", "VJC24C"))
+        self.assertIn("from_next_year_report:VJC24C", found_log.warnings)
+        request = next(iter(tree.required_leaves("interest_expense", "corporate", 2023)[0]))
+        (outcome,) = LeafExtractor(store, tree, templates).extract("VJC", "consolidated", [request]).outcomes
+        self.assertEqual(found_log.warnings, outcome.extracted.warnings)
+
+    def test_other_outcomes_carry_no_warnings(self):
+        g = gatherer()
+        (log,) = g.gather([DataNeed("interest_expense", "VJC", 2023, scope="separate")])
+        self.assertEqual((log.outcome, log.warnings), ("ReportMissing", ()))
+
+    def test_warnings_is_the_last_field_and_defaults_to_empty(self):
+        self.assertEqual(dataclasses.fields(LeafLog)[-1].name, "warnings")
+        log = LeafLog("interest_expense", "VJC", 2023, "consolidated", "NotFound", "no_row", None, None, None, None,
+                      None, "extractor")
+        self.assertEqual(log.warnings, ())
+
+    def test_record_evidence_fields_are_unchanged(self):
+        def timeout(prompt):
+            raise TimeoutError("secret")
+
+        store = store_of((doc("VJC23C", 2023), [is_table("VJC23C", is_rows(2023, interest=False))]))
+        evidence = gatherer(store, LlmCellLocator(timeout)).gather([DataNeed("interest_expense", "VJC", 2023)])
+        self.assertTrue(evidence[0].warnings)
+        run = AgentRun("refused", "x", "facts_missing", None, (), (), 1, 0.0, evidence=evidence)
+        record = run_record(run, question_id=1, question="q", system="advanced_rag",
+                            config=experiment_config("advanced_rag"), model="m", retrieval_calls=0,
+                            llm_calls_by_stage={}, tokens=None)
+        self.assertEqual(set(record["evidence"][0]), {"leaf_id", "ticker", "year", "scope", "outcome",
+                                                      "reason", "value", "chunk_id", "doc_id", "page",
+                                                      "row_label", "tool"})
+        self.assertNotIn("llm_fallback_error", json.dumps(record))
 
 
 class CappedLocatorTest(unittest.TestCase):
