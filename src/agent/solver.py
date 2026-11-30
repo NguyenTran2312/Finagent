@@ -149,48 +149,31 @@ def solve(question: str, plan: QueryPlan, mappings: Sequence[MetricMapping], gat
     attempts: list[Attempt] = []
     gather_rounds = 0
     for number in range(1, config.max_repairs + 2):
-        prompt = _prompt(question, plan, mappings, tree, gatherer.facts, context,
-                         attempts[-1] if attempts else None)
-        try:
-            draft = llm(prompt, SolutionDraft)
-        except LlmMalformedOutput:  # a reply that does not parse is repaired like a bad draft
+        draft = draft_solution(question, plan, mappings, tree, gatherer.facts, context, llm,
+                               attempts[-1] if attempts else None)
+        if draft is None:  # a reply that does not parse is repaired like a bad draft
             attempt = Attempt(number, "", (), (), (MALFORMED_DRAFT,), "repair")
             attempts.append(attempt)
             on_attempt(attempt)
             continue
-        needs = tuple(DataNeed(n.node_id, n.ticker, n.year, n.scope, n.helper) for n in draft.needs)
+        needs = declared_needs(draft)
         gathered: tuple[LeafLog, ...] = ()
         failed: tuple[LeafLog, ...] = ()
         ungathered: tuple[DataNeed, ...] = ()
         result: ExecutionResult | None = None
-        claimed = claimed_answer(draft)
-        claim_problems = () if claimed is not None else (
-            f"claim does not parse: {draft.claimed_value} {draft.claimed_unit} "
-            f"(claimed_unit must be one of: {', '.join(CLAIM_UNITS)})",)
-        unknown = [n.node_id for n in needs if not _known(tree, n.node_id)]
-        if unknown:
-            problems = (*(f"unknown node id: {node_id}" for node_id in dict.fromkeys(unknown)),
-                        *claim_problems)
+        claimed, claim_problems, blocking = precheck(draft, tree)
+        if blocking:
+            problems = blocking
         else:
             new = [n for n in needs if not gatherer.requested(n)]
             if new and gather_rounds < config.max_gather_rounds:
                 gather_rounds += 1
                 gathered = gatherer.gather(new)
-            outcome = sandbox.run(draft.code, tree, gatherer.facts, context)
-            if isinstance(outcome, ExecutionFailure):
-                if outcome.detail in _DATA_FAILURES:
-                    failed = tuple(log for n in needs for log in gatherer.unmet(n))
-                    problems = () if failed else (UNDECLARED_DATA, *claim_problems)
-                    if not failed:
-                        ungathered = tuple(dict.fromkeys(n for n in needs if not gatherer.requested(n)))
-                else:
-                    problems = (*_failure_problems(outcome), *claim_problems)
-            elif claimed is None:  # R8: never gate without a claim; the attempt cannot pass
-                problems = claim_problems
+            run = execute(draft, claimed, claim_problems, tree, gatherer.facts, context)
+            if run.kind == "data_failure":
+                failed, problems, ungathered = data_failure_fields(needs, gatherer, claim_problems)
             else:
-                report = run_gates(draft.code, outcome, tree, gatherer.facts, context, claimed=claimed)
-                problems = tuple(f"{i.code}: {i.message}" for i in report.issues if i.severity == "error")
-                result = outcome if report.passed else None
+                problems, result = run.problems, run.result
         status = "facts_missing" if failed else "passed" if result is not None else "repair"
         attempt = Attempt(number, draft.code, needs, gathered, problems, status, ungathered)
         attempts.append(attempt)
@@ -200,6 +183,84 @@ def solve(question: str, plan: QueryPlan, mappings: Sequence[MetricMapping], gat
         if status == "passed":
             return SolveResult("passed", result, tuple(attempts), ())
     return SolveResult("gates_failed", None, tuple(attempts), ())
+
+
+# --- step functions (spec S1): solve() composes them; an orchestrator may drive them ---------
+@dataclass(frozen=True)
+class Execution:
+    """One run of a draft's program over a given FactSet, then the gates.
+
+    ``kind``: ``data_failure`` (MissingFact / MetricUnavailable; ``problems`` empty), ``failure``
+    (any other sandbox failure), ``no_claim`` (ran, but never gated without a claim),
+    ``gates_failed`` or ``passed``. ``result`` is the sandbox result only when ``passed``.
+    ``gate_codes``: codes of the error-severity gate issues, in report order. ``metrics_used``:
+    ``trace.metrics_used()`` (sorted) whenever the sandbox returned a result.
+    """
+    kind: Literal["data_failure", "failure", "no_claim", "gates_failed", "passed"]
+    problems: tuple[str, ...]
+    result: ExecutionResult | None
+    gate_codes: tuple[str, ...]
+    metrics_used: tuple[str, ...]
+
+
+def draft_solution(question: str, plan: QueryPlan, mappings: Sequence[MetricMapping], tree: MetricTree,
+                   facts: FactSet, context: ExecutionContext, llm: StructuredLlm,
+                   last_attempt: Attempt | None) -> SolutionDraft | None:
+    """One SolutionDraft call; None when the reply does not match the schema."""
+    prompt = _prompt(question, plan, mappings, tree, facts, context, last_attempt)
+    try:
+        return llm(prompt, SolutionDraft)
+    except LlmMalformedOutput:
+        return None
+
+
+def declared_needs(draft: SolutionDraft) -> tuple[DataNeed, ...]:
+    return tuple(DataNeed(n.node_id, n.ticker, n.year, n.scope, n.helper) for n in draft.needs)
+
+
+def precheck(draft: SolutionDraft, tree: MetricTree) -> tuple[Answer | None, tuple[str, ...], tuple[str, ...]]:
+    """``(claimed, claim_problems, blocking)``. ``blocking`` (unknown node ids, then the claim
+    problems) is non-empty only when a declared need names a node the tree does not know."""
+    claimed = claimed_answer(draft)
+    claim_problems = () if claimed is not None else (
+        f"claim does not parse: {draft.claimed_value} {draft.claimed_unit} "
+        f"(claimed_unit must be one of: {', '.join(CLAIM_UNITS)})",)
+    unknown = [n.node_id for n in declared_needs(draft) if not _known(tree, n.node_id)]
+    if not unknown:
+        return claimed, claim_problems, ()
+    return claimed, claim_problems, (*(f"unknown node id: {node_id}" for node_id in dict.fromkeys(unknown)),
+                                     *claim_problems)
+
+
+def execute(draft: SolutionDraft, claimed: Answer | None, claim_problems: tuple[str, ...],
+            tree: MetricTree, facts: FactSet, context: ExecutionContext) -> Execution:
+    """Run the program in the sandbox over exactly ``facts``, then the gates."""
+    outcome = sandbox.run(draft.code, tree, facts, context)
+    if isinstance(outcome, ExecutionFailure):
+        if outcome.detail in _DATA_FAILURES:
+            return Execution("data_failure", (), None, (), ())
+        return Execution("failure", (*_failure_problems(outcome), *claim_problems), None, (), ())
+    metrics_used = tuple(sorted(outcome.trace.metrics_used()))
+    if claimed is None:  # R8: never gate without a claim; the attempt cannot pass
+        return Execution("no_claim", claim_problems, None, (), metrics_used)
+    report = run_gates(draft.code, outcome, tree, facts, context, claimed=claimed)
+    errors = [i for i in report.issues if i.severity == "error"]
+    problems = tuple(f"{i.code}: {i.message}" for i in errors)
+    codes = tuple(i.code for i in errors)
+    if report.passed:
+        return Execution("passed", problems, outcome, codes, metrics_used)
+    return Execution("gates_failed", problems, None, codes, metrics_used)
+
+
+def data_failure_fields(needs: Sequence[DataNeed], gatherer: Gatherer, claim_problems: tuple[str, ...]
+                        ) -> tuple[tuple[LeafLog, ...], tuple[str, ...], tuple[DataNeed, ...]]:
+    """``(failed, problems, ungathered)`` after a data failure: the declared needs' unmet logs; or,
+    when none failed, the undeclared-data problem and the declared needs never gathered."""
+    failed = tuple(log for n in needs for log in gatherer.unmet(n))
+    if failed:
+        return failed, (), ()
+    return failed, (UNDECLARED_DATA, *claim_problems), tuple(dict.fromkeys(n for n in needs
+                                                                           if not gatherer.requested(n)))
 
 
 # --- internals ----------------------------------------------------------------------------

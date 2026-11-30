@@ -7,17 +7,25 @@ from src.agent.metrics import MetricMapping
 from src.agent.solver import (
     CLAIM_UNITS,
     MALFORMED_DRAFT,
+    Attempt,
     NeedModel,
     SolutionDraft,
     build_context,
     claimed_answer,
+    data_failure_fields,
+    declared_needs,
+    draft_solution,
+    execute,
+    precheck,
     solve,
 )
 from src.agent.types import AgentConfig, DataNeed
 from src.calculation import MONEY_SCALES, Answer, Dimension, Quantity, display_unit, to_display
+from src.calculation.facts import FactSet
 from src.extraction.extractor import LeafExtractor
 from src.query_paraphrase.schemas import QueryPlan
 from tests.agent_fixtures import ScriptedLlm
+from tests.extraction_fixtures import record
 from tests.test_extraction_extractor import default_store, doc, is_rows, is_table, store_of, templates, tree
 from tests.test_query_validation import plan, sq
 
@@ -263,6 +271,129 @@ class SolveTest(unittest.TestCase):
         result = self.run_solve(draft(code=code), config=AgentConfig(max_repairs=0, max_gather_rounds=0))
         (attempt,) = result.attempts
         self.assertEqual((attempt.problems, attempt.ungathered), ((UNDECLARED,), ()))
+
+
+
+# --- S1: step functions (solve() composes them; its tests above are the behavioural proof) -------
+ROE_QUESTION = "ROA của VJC năm 2023 là bao nhiêu phần trăm?"
+ROE_CODE = 'def solution():\n    return answer(metric("roe", "VJC", 2023), "percent")\n'
+
+
+def roe_gatherer():
+    income = is_rows(2023) + [["60", "Lợi nhuận sau thuế thu nhập doanh nghiệp", "", "1.000.000.000",
+                               "900.000.000"]]
+    balance = [["Mã số", "", "Thuyết minh", "31.12.2023 VND", "31.12.2022 VND"],
+               ["400", "Vốn chủ sở hữu", "", "12.000.000.000", "8.000.000.000"]]
+    store = store_of((doc("VJC23C", 2023), [is_table("VJC23C", income),
+                                            record("VJC23C", 2, 14, balance, kind="balance_sheet")]))
+    gatherer = make_gatherer(store)
+    gatherer.gather([DataNeed("roe", "VJC", 2023)])
+    return gatherer
+
+
+class StepFunctionTest(unittest.TestCase):
+    def setUp(self):
+        self.context = build_context(QUESTION, MAPPINGS, templates, "consolidated")
+
+    def pregathered(self):
+        gatherer = make_gatherer()
+        gatherer.gather([DataNeed("interest_expense", "VJC", 2023)])
+        return gatherer
+
+    def test_draft_solution_returns_the_draft_of_one_call(self):
+        llm = ScriptedLlm(draft())
+        self.assertEqual(draft_solution(QUESTION, PLAN, MAPPINGS, tree, FactSet(()), self.context, llm, None),
+                         draft())
+        self.assertEqual(len(llm.prompts), 1)
+        self.assertIn("(none yet)", llm.prompts[0])
+        self.assertNotIn("Problems found:", llm.prompts[0])
+
+    def test_draft_solution_returns_none_on_malformed_output(self):
+        llm = ScriptedLlm(LlmMalformedOutput("x"))
+        self.assertIsNone(draft_solution(QUESTION, PLAN, MAPPINGS, tree, FactSet(()), self.context, llm, None))
+        self.assertEqual(len(llm.prompts), 1)
+
+    def test_draft_solution_shows_the_last_attempt(self):
+        last = Attempt(1, "def solution():\n    pass\n", (), (), ("agreement: x",), "repair")
+        llm = ScriptedLlm(draft())
+        draft_solution(QUESTION, PLAN, MAPPINGS, tree, self.pregathered().facts, self.context, llm, last)
+        self.assertIn("Problems found:\n- agreement: x", llm.prompts[0])
+        self.assertIn("interest_expense VJC 2023 consolidated = -1950254195864", llm.prompts[0])
+
+    def test_draft_solution_propagates_unavailable(self):
+        with self.assertRaises(LlmUnavailable):
+            draft_solution(QUESTION, PLAN, MAPPINGS, tree, FactSet(()), self.context,
+                           ScriptedLlm(LlmUnavailable("TimeoutError")), None)
+
+    def test_declared_needs(self):
+        scoped = NeedModel(node_id="roe", ticker="vjc", year=2023, scope="separate", helper="metric")
+        self.assertEqual(declared_needs(draft(needs=(INTEREST, scoped))),
+                         (DataNeed("interest_expense", "VJC", 2023, None, "metric"),
+                          DataNeed("roe", "vjc", 2023, "separate", "metric")))
+
+    def test_precheck_blocks_unknown_nodes_before_any_gather(self):
+        bad = NeedModel(node_id="nope", ticker="VJC", year=2023)
+        claimed, claim_problems, blocking = precheck(draft(needs=(bad, bad, INTEREST)), tree)
+        self.assertEqual(blocking[0], "unknown node id: nope")
+        self.assertEqual((claim_problems, blocking), ((), ("unknown node id: nope",)))
+        self.assertIsNotNone(claimed)
+        claimed, claim_problems, blocking = precheck(draft(value="x", needs=(bad,)), tree)
+        self.assertIsNone(claimed)
+        self.assertEqual(blocking, ("unknown node id: nope", *claim_problems))
+        self.assertTrue(claim_problems[0].startswith("claim does not parse: x ty"))
+
+    def test_precheck_does_not_block_on_a_bad_claim_alone(self):
+        claimed, claim_problems, blocking = precheck(draft(value="x"), tree)
+        self.assertEqual((claimed, blocking, len(claim_problems)), (None, (), 1))
+
+    def test_execute_reads_only_the_given_facts(self):
+        claimed = claimed_answer(draft())
+        run = execute(draft(), claimed, (), tree, FactSet(()), self.context)
+        self.assertEqual((run.kind, run.problems), ("data_failure", ()))
+        self.assertEqual((run.result, run.gate_codes, run.metrics_used), (None, (), ()))
+
+    def test_execute_passes_over_the_given_facts(self):
+        claimed = claimed_answer(draft())
+        run = execute(draft(), claimed, (), tree, self.pregathered().facts, self.context)
+        self.assertEqual((run.kind, run.problems, run.gate_codes), ("passed", (), ()))
+        self.assertEqual(run.result.answer.value, Quantity(D("-1950254195864"), Dimension.MONEY))
+
+    def test_execute_failure_keeps_rejections_then_claim_problems(self):
+        bad = 'def solution():\n    import os\n    return answer(fact("interest_expense", "VJC", 2023), "ty")\n'
+        run = execute(draft(code=bad), None, ("claim problem",), tree, self.pregathered().facts, self.context)
+        self.assertEqual(run.kind, "failure")
+        self.assertTrue(any("import is forbidden" in p for p in run.problems))
+        self.assertEqual(run.problems[-1], "claim problem")
+        self.assertIsNone(run.result)
+
+    def test_execute_never_gates_without_a_claim(self):
+        run = execute(draft(), None, ("claim problem",), tree, self.pregathered().facts, self.context)
+        self.assertEqual((run.kind, run.problems, run.result, run.gate_codes), ("no_claim", ("claim problem",), None, ()))
+
+    def test_gate_failure_keeps_codes_and_metrics_used(self):
+        context = build_context(ROE_QUESTION, (MetricMapping("q1", "roa", "alias"),), templates, "consolidated")
+        roe = draft(code=ROE_CODE, value="10", unit="percent", needs=(NeedModel(node_id="roe", ticker="VJC", year=2023),))
+        run = execute(roe, claimed_answer(roe), (), tree, roe_gatherer().facts, context)
+        self.assertEqual(run.kind, "gates_failed")
+        self.assertEqual(run.gate_codes, ("formula",))
+        self.assertIn("roe", run.metrics_used)
+        self.assertTrue(run.problems[0].startswith("formula: "))
+        self.assertIsNone(run.result)
+
+    def test_data_failure_fields_for_a_failed_declared_need(self):
+        gatherer = make_gatherer(store_of((doc("VJC23C", 2023), [is_table("VJC23C", is_rows(2023, interest=False))])))
+        needs = (DataNeed("interest_expense", "VJC", 2023),)
+        gatherer.gather(needs)
+        failed, problems, ungathered = data_failure_fields(needs, gatherer, ("claim problem",))
+        self.assertEqual([(l.leaf_id, l.outcome) for l in failed], [("interest_expense", "NotFound")])
+        self.assertEqual((problems, ungathered), ((), ()))
+
+    def test_data_failure_fields_for_undeclared_data(self):
+        gatherer = self.pregathered()
+        later = DataNeed("interest_expense", "VJC", 2022)
+        needs = (DataNeed("interest_expense", "VJC", 2023), later, later)
+        failed, problems, ungathered = data_failure_fields(needs, gatherer, ("claim problem",))
+        self.assertEqual((failed, problems, ungathered), ((), (UNDECLARED, "claim problem"), (later,)))
 
 
 if __name__ == "__main__":
