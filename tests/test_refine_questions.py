@@ -8,6 +8,7 @@ from main.refine_questions import (
     rank_indices,
     refine_question,
     retrieve_refined,
+    year_intervals,
 )
 from retrieval.bm25 import build_bm25
 from retrieval.filters import normalize_metadata_filters
@@ -132,6 +133,33 @@ class RefineQuestionsTests(unittest.TestCase):
         self.assertEqual(scores, expected["scores"])
         self.assertEqual(len(docs), 3)  # the zero-score "lợi nhuận gộp" is dropped
         self.assertEqual(rank_indices(bm25, "doanh thu", [], 3), ([], []))
+
+
+# Years refine_question returned at d735b2c, before year_intervals was extracted (plan D1).
+KNOWN = {"VJC"}
+BASELINE_YEARS = {
+    "giai đoạn 2020 đến 2023": [2020, 2021, 2022, 2023],
+    "2021-2023": [2021, 2022, 2023],
+    "năm 2019 – năm 2020": [2019, 2020],
+    "2023-2021": [2021, 2023],
+    "2022": [2022],
+}
+
+
+class YearIntervalsTests(unittest.TestCase):
+    def test_year_intervals_returns_matched_pairs_in_order(self):
+        self.assertEqual(year_intervals("Doanh thu VJC từ năm 2020 đến năm 2022 và 2023-2024"),
+                         ((2020, 2022), (2023, 2024)))
+        self.assertEqual(year_intervals("Doanh thu VJC năm 2022"), ())
+
+    def test_refine_question_years_unchanged_for_ranges_and_endpoints(self):
+        for q in ("giai đoạn 2020 đến 2023", "2021-2023", "năm 2019 – năm 2020", "2023-2021", "2022"):
+            with self.subTest(q=q):
+                self.assertEqual(refine_question(q, KNOWN)["years"], BASELINE_YEARS[q])
+
+    def test_reversed_range_adds_no_year_beyond_its_endpoints(self):
+        self.assertEqual(year_intervals("2023-2021"), ((2023, 2021),))
+        self.assertEqual(refine_question("2023-2021", KNOWN)["years"], [2021, 2023])
 
 
 if __name__ == "__main__":

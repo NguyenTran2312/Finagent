@@ -10,6 +10,33 @@ if TYPE_CHECKING:
     from langchain_core.documents import Document
 
 
+def year_intervals(question: str) -> tuple[tuple[int, int], ...]:
+    """The ``(start, end)`` pairs the stated year ranges match, in match order.
+
+    The "từ/giai đoạn ... đến/tới ..." pattern runs on the folded question first, then the dash
+    pattern on the casefolded question. Endpoints are inclusive; a reversed pair contains no year.
+    """
+    if not isinstance(question, str):
+        raise ValueError("Question must be a string")
+    year_range = r"((?:19|20|21)\d{2})"
+    range_patterns = (
+        (
+            fold_text(question),
+            rf"\b(?:(?:tu|trong)\s+)?(?:(?:giai\s+doan)\s+)?"
+            rf"(?:tu\s+)?(?:nam\s+)?{year_range}\s+"
+            rf"(?:den|toi|cho\s+den|cho\s+toi|den\s+het|toi\s+het)\s+"
+            rf"(?:nam\s+)?{year_range}\b",
+        ),
+        (
+            question.casefold(),
+            rf"\b(?:năm|nam)?\s*{year_range}\s*[-–—]\s*"
+            rf"(?:năm|nam)?\s*{year_range}\b",
+        ),
+    )
+    return tuple((int(start), int(end)) for source, pattern in range_patterns
+                 for start, end in re.findall(pattern, source))
+
+
 def refine_question(question: str, known_tickers: set[str], *,
                     default_scope: str | None = "consolidated") -> dict:
     """Extract explicit ticker/year/scope constraints without using gold labels.
@@ -29,24 +56,8 @@ def refine_question(question: str, known_tickers: set[str], *,
     ))
     text = fold_text(question)
     years = {int(year) for year in re.findall(r"\b(?:19|20|21)\d{2}\b", text)}
-    year_range = r"((?:19|20|21)\d{2})"
-    range_patterns = (
-        (
-            text,
-            rf"\b(?:(?:tu|trong)\s+)?(?:(?:giai\s+doan)\s+)?"
-            rf"(?:tu\s+)?(?:nam\s+)?{year_range}\s+"
-            rf"(?:den|toi|cho\s+den|cho\s+toi|den\s+het|toi\s+het)\s+"
-            rf"(?:nam\s+)?{year_range}\b",
-        ),
-        (
-            question.casefold(),
-            rf"\b(?:năm|nam)?\s*{year_range}\s*[-–—]\s*"
-            rf"(?:năm|nam)?\s*{year_range}\b",
-        ),
-    )
-    for source, pattern in range_patterns:
-        for start, end in re.findall(pattern, source):
-            years.update(range(int(start), int(end) + 1))
+    for start, end in year_intervals(question):
+        years.update(range(start, end + 1))
     scopes = []
     for scope, phrases in (
         ("consolidated", ("hop nhat", "consolidated")),
