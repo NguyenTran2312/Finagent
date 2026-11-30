@@ -69,6 +69,7 @@ class ExtractionResult:
     ticker: str
     scope: Scope
     outcomes: tuple[Outcome, ...]  # one per distinct request, request order
+    deferred: tuple[DeferredLocate, ...] = ()  # S3: request order; only with ``defer_locator=True``
 
     @property
     def facts(self) -> tuple[ExtractedFact, ...]:
@@ -166,6 +167,28 @@ class _Job:
 
 
 @dataclass(frozen=True)
+class DeferredLocate:
+    """S3: what ``_locate`` needs for a NotFound the inline mode would locate, bound to its extraction.
+
+    ``job`` carries the template's leaves, the leaf and that call's rankings (``job.call``), so a later
+    ``LeafExtractor.locate_deferred`` makes no store or retrieval call. ``docs`` are the source's loaded
+    documents in report-store order; ``deterministic`` is the NotFound the deterministic search returned.
+    """
+
+    ticker: str
+    scope: Scope
+    request: LeafRequest
+    role: SourceRole
+    docs: tuple[_Doc, ...]
+    deterministic: NotFound
+    job: _Job
+
+    @property
+    def documents(self) -> int:
+        return len(self.docs)
+
+
+@dataclass(frozen=True)
 class _HitRead:
     """A matched row with its period column(s) read: one read, or every column's read when they differ."""
 
@@ -193,12 +216,20 @@ class LeafExtractor:
         self._fallback = fallback
         self._retriever = retriever
 
-    def extract(self, ticker: str, scope: Scope, requests: Sequence[LeafRequest]) -> ExtractionResult:
+    def extract(self, ticker: str, scope: Scope, requests: Sequence[LeafRequest], *,
+                defer_locator: bool = False) -> ExtractionResult:
+        """With ``defer_locator``, a NotFound the locator would see is returned as the deterministic
+        search left it, with a ``DeferredLocate`` snapshot for ``locate_deferred`` (S3)."""
         ticker, template, distinct, leaves = self._validate(ticker, scope, requests)
+        deferred: list[DeferredLocate] | None = [] if defer_locator else None
         with self._store.session() as session:  # E1: exactly one session per call
             call = _Call(session, ticker, self._retriever)
-            outcomes = tuple(self._outcome(call, template, leaves.get(r), scope, r) for r in distinct)
-        return ExtractionResult(ticker, scope, outcomes)
+            outcomes = tuple(self._outcome(call, template, leaves.get(r), scope, r, deferred) for r in distinct)
+        return ExtractionResult(ticker, scope, outcomes, tuple(deferred or ()))
+
+    def locate_deferred(self, snapshot: DeferredLocate) -> Outcome:
+        """S3: the locator steps the inline mode runs, on the snapshot alone (no session, no retrieval)."""
+        return self._locate(snapshot.job, snapshot.docs, snapshot.role, snapshot.deterministic)
 
     # --- validation (§5.1, R4; no store access) ------------------------------
     def _validate(self, ticker, scope, requests):
@@ -229,7 +260,8 @@ class LeafExtractor:
         return ticker, template, distinct, leaves
 
     # --- one request (§5.2, §5.3, §5.6) ---------------------------------------
-    def _outcome(self, call: _Call, template, leaf: LeafDef | None, scope: Scope, request: LeafRequest) -> Outcome:
+    def _outcome(self, call: _Call, template, leaf: LeafDef | None, scope: Scope, request: LeafRequest,
+                 deferred: list[DeferredLocate] | None = None) -> Outcome:
         keys = {"ticker": call.ticker, "scope": scope, "request": request}
         if template is None:
             return UnknownTicker(**keys)
@@ -245,6 +277,10 @@ class LeafExtractor:
             outcome = _combine_sources(outcome, fallback)
         if isinstance(outcome, NotFound) and self._fallback is not None and (primary_docs or next_docs):
             role: SourceRole = "primary" if primary_docs else "fallback"
+            if deferred is not None:  # S3: locate later, from this snapshot
+                deferred.append(DeferredLocate(call.ticker, scope, request, role, primary_docs or next_docs,
+                                               outcome, job))
+                return outcome
             outcome = self._locate(job, primary_docs or next_docs, role, outcome)
         return outcome
 

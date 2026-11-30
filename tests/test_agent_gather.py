@@ -8,6 +8,7 @@ from src.agent.gather import CappedLocator, Gatherer
 from src.agent.types import AgentRun, DataNeed, LeafLog
 from src.calculation.facts import FactKey
 from src.extraction.extractor import LeafExtractor, LocatorResult
+from src.extraction.templates import TickerTemplates
 from src.extraction.llm_fallback import LlmCellLocator
 from tests.test_extraction_extractor import (
     StubLocator,
@@ -15,9 +16,11 @@ from tests.test_extraction_extractor import (
     doc,
     is_rows,
     is_table,
+    read_label,
     store_of,
     templates,
     tree,
+    variant_store,
 )
 
 
@@ -180,6 +183,213 @@ class CappedLocatorTest(unittest.TestCase):
         self.assertEqual((result.read, result.reason, result.warnings), (None, "locator_skipped", ()))
         self.assertEqual((capped.calls, len(stub.calls)), (1, 1))
         self.assertEqual(capped.skipped, {("net_revenue", 2023)})
+
+
+
+# --- S3: deferred locator ------------------------------------------------------------------------
+def deferred_gatherer(store, locator, max_calls=6, ticker_templates=templates, defer_locator=True):
+    factory = lambda loc: LeafExtractor(store, tree, ticker_templates, fallback=loc)
+    return Gatherer(tree, ticker_templates, factory, locator, max_calls, "consolidated", defer_locator=defer_locator)
+
+
+def not_present(views):
+    return LocatorResult(None, None, ())
+
+
+def invocations(stub):
+    return [(leaf_id, ids[0]) for leaf_id, _, _, ids in stub.calls]
+
+
+IE, COGS = ("interest_expense", "VJC", 2023, "consolidated"), ("cost_of_goods_sold", "VJC", 2023, "consolidated")
+TWO_TARGETS = [DataNeed("interest_expense", "VJC", 2023), DataNeed("cost_of_goods_sold", "VJC", 2023)]
+
+
+class DeferredGatherTest(unittest.TestCase):
+    def test_gather_defers_without_any_locator_call(self):
+        stub = StubLocator(not_present)
+        g = deferred_gatherer(variant_store(), stub, max_calls=4)
+        logs = g.gather(TWO_TARGETS)
+        self.assertEqual(stub.calls, [])
+        self.assertEqual([(l.outcome, l.tool) for l in logs], [("NotFound", "extractor")] * 2)
+        self.assertEqual(g.deferred_keys(), (IE, COGS))
+        self.assertEqual((g.demand(g.deferred_keys()), g.demand([COGS]), g.demand(())), (6, 3, 0))
+        self.assertEqual(g.locator_remaining(), 4)
+        self.assertEqual((g.cached(IE), g.cached(("x", "VJC", 2023, "consolidated"))), (logs[0], None))
+        self.assertEqual(g.need_keys(TWO_TARGETS[0]), [IE])
+
+    def test_cap_truncates_two_targets_of_three_documents(self):  # cap 4, §11.8
+        stub = StubLocator(not_present)
+        g = deferred_gatherer(variant_store(), stub, max_calls=4)
+        g.gather(TWO_TARGETS)
+        before = g.log
+        located = g.locate(g.deferred_keys())
+        t1, t2 = "interest_expense", "cost_of_goods_sold"
+        d1, d2, d3 = "VJC23C", "VJC23C1", "VJC23C2"
+        self.assertEqual(invocations(stub), [(t1, d1), (t1, d2), (t1, d3), (t2, d1)])
+        self.assertEqual(g.cached(COGS).tool, "locator_skipped")
+        self.assertEqual(g.cached(IE).tool, "extractor")
+        self.assertEqual(located, (g.cached(IE), g.cached(COGS)))
+        self.assertEqual(g.log, located)  # replaced in place, same indices
+        self.assertEqual(len(g.log), len(before))
+        self.assertEqual((g.deferred_keys(), g.locator_remaining()), ((), 0))
+
+    def test_locate_all_equals_the_inline_mode(self):  # Fixed F2 versus inline, §9.2 / §11.8
+        needs = TWO_TARGETS + [DataNeed("net_revenue", "VJC", 2023)]
+        for cap in (2, 4, 6):
+            with self.subTest(cap=cap):
+                inline_stub, deferred_stub = StubLocator(read_label("- Trong đó: Chi phí lãi vay")), \
+                    StubLocator(read_label("- Trong đó: Chi phí lãi vay"))
+                inline = deferred_gatherer(variant_store(), inline_stub, cap, defer_locator=False)
+                inline.gather(needs)
+                deferred = deferred_gatherer(variant_store(), deferred_stub, cap)
+                deferred.gather(needs)
+                deferred.locate(deferred.deferred_keys())
+                self.assertEqual(deferred.log, inline.log)
+                self.assertEqual(invocations(deferred_stub), invocations(inline_stub))
+                self.assertEqual(list(deferred.facts), list(inline.facts))  # same FactSet order
+                self.assertEqual(deferred.locator_remaining(), inline.locator_remaining())
+
+    def test_skip_is_attributed_to_the_full_key_across_tickers(self):  # same leaf and year, VJC and HVN
+        two = TickerTemplates({"VJC": "corporate", "HVN": "corporate"})
+        store = store_of((doc("VJC23C", 2023), [is_table("VJC23C", is_rows(2023, interest=False))]),
+                         (doc("HVN23C", 2023, ticker="HVN"), [is_table("HVN23C", is_rows(2023, interest=False))]))
+        g = deferred_gatherer(store, StubLocator(read_label("- Trong đó: Chi phí lãi vay")), 1, two)
+        g.gather([DataNeed("interest_expense", "VJC", 2023), DataNeed("interest_expense", "HVN", 2023)])
+        vjc, hvn = IE, ("interest_expense", "HVN", 2023, "consolidated")
+        self.assertEqual(g.deferred_keys(), (vjc, hvn))
+        g.locate([hvn, vjc])  # canonical order, not the order passed
+        self.assertEqual((g.cached(vjc).tool, g.cached(hvn).tool), ("locator", "locator_skipped"))
+        self.assertEqual((g.cached(vjc).outcome, g.cached(hvn).outcome), ("Found", "NotFound"))
+
+    def test_group_order_is_a_stable_concatenation_not_a_sort(self):  # §11.8
+        store = store_of((doc("VJC23C", 2023), [is_table("VJC23C", is_rows(2023, interest=False))]),
+                         (doc("VJC22C", 2022), [is_table("VJC22C", is_rows(2022, interest=False))]))
+        g = deferred_gatherer(store, StubLocator(not_present))
+        g.gather([DataNeed("interest_expense", "VJC", 2023),
+                  DataNeed("cost_of_goods_sold", "VJC", 2023, helper="avg_balance"),
+                  DataNeed("cost_of_goods_sold", "VJC", 2022)])  # shared key: once
+        cogs_2022 = ("cost_of_goods_sold", "VJC", 2022, "consolidated")
+        expected_concatenation = (IE, cogs_2022, COGS)
+        self.assertEqual(g.deferred_keys(), expected_concatenation)
+        self.assertNotEqual(expected_concatenation, tuple(sorted(expected_concatenation, key=lambda k: (k[2], k[0]))))
+
+    def test_located_facts_join_the_factset_in_log_order(self):
+        stub = StubLocator(read_label("- Trong đó: Chi phí lãi vay"))
+        g = deferred_gatherer(variant_store(), stub)
+        g.gather([DataNeed("interest_expense", "VJC", 2023), DataNeed("net_revenue", "VJC", 2023)])
+        revenue = ("net_revenue", "VJC", 2023, "consolidated")
+        self.assertEqual([f.metric_id for f in g.facts], ["net_revenue"])
+        g.locate([IE])
+        self.assertEqual([f.metric_id for f in g.facts], ["interest_expense", "net_revenue"])
+        self.assertEqual([f.metric_id for f in g.facts_for([IE])], ["interest_expense"])
+        self.assertEqual([f.metric_id for f in g.facts_for([revenue, COGS])], ["net_revenue"])
+
+    def test_discard_deferred_leaves_no_snapshot(self):
+        stub = StubLocator(not_present)
+        g = deferred_gatherer(variant_store(), stub)
+        logs = g.gather(TWO_TARGETS)
+        g.discard_deferred()
+        self.assertEqual(g.deferred_keys(), ())
+        self.assertEqual(g.log, logs)  # the deterministic logs stay
+        with self.assertRaises(KeyError):
+            g.locate([IE])
+        with self.assertRaises(KeyError):
+            g.demand([IE])
+        self.assertEqual(stub.calls, [])
+
+    def test_a_located_key_is_consumed(self):
+        stub = StubLocator(not_present)
+        g = deferred_gatherer(variant_store(), stub)
+        g.gather(TWO_TARGETS)
+        g.locate([IE])
+        self.assertEqual(g.deferred_keys(), (COGS,))
+        with self.assertRaises(KeyError):
+            g.locate([IE, COGS])
+        self.assertEqual(len(stub.calls), 3)  # the refused call located nothing
+
+    def test_inline_mode_is_the_default_and_unchanged(self):
+        stub = StubLocator(not_present)
+        g = gatherer(variant_store(), stub, max_calls=4)
+        g.gather(TWO_TARGETS)
+        self.assertEqual(g.deferred_keys(), ())
+        self.assertEqual(len(stub.calls), 4)
+        self.assertEqual(g.locator_remaining(), 0)
+        self.assertEqual(g.cached(COGS).tool, "locator_skipped")
+        self.assertEqual(gatherer().locator_remaining(), 0)  # no locator
+
+
+
+class LocatorDown(Exception):
+    """A locator failure that is not mapped to a NotFound (outside ``llm_errors``), so it propagates."""
+
+
+def scripted(*steps):
+    """One response per locator invocation, in order; ``not_present`` once the script runs out."""
+    steps = list(steps)
+
+    def respond(views):
+        step = steps.pop(0) if steps else not_present
+        if isinstance(step, Exception):
+            raise step
+        return step(views)
+    return respond
+
+
+class DeferredLocateFailureTest(unittest.TestCase):
+    """A propagated locator exception: completed targets stay published, the attempted snapshot is retired."""
+
+    def one_doc_store(self):
+        return store_of((doc("VJC23C", 2023), [is_table("VJC23C", is_rows(2023, interest=False))]))
+
+    def test_exception_after_a_completed_target_keeps_public_views_consistent(self):
+        down = LocatorDown("down")
+        stub = StubLocator(scripted(read_label("- Trong đó: Chi phí lãi vay"), down))
+        g = deferred_gatherer(self.one_doc_store(), stub, max_calls=6)
+        g.gather(TWO_TARGETS)
+        with self.assertRaises(LocatorDown) as raised:
+            g.locate(g.deferred_keys())
+        self.assertIs(raised.exception, down)  # the original exception
+        located = g.cached(IE)
+        self.assertEqual((located.outcome, located.tool), ("Found", "locator"))
+        self.assertIn(located, g.log)
+        self.assertEqual([f.metric_id for f in g.facts], ["interest_expense"])
+        self.assertEqual([f.metric_id for f in g.facts_for([IE, COGS])], ["interest_expense"])
+        self.assertEqual((g.cached(COGS).outcome, g.cached(COGS).tool), ("NotFound", "extractor"))
+        self.assertEqual(g.deferred_keys(), ())  # the attempted snapshot is retired
+        self.assertEqual((len(stub.calls), g.locator_remaining()), (2, 4))  # budget stays consumed
+
+    def test_exception_midway_through_variants_retires_only_that_snapshot(self):
+        down = LocatorDown("down")
+        stub = StubLocator(scripted(not_present, down))
+        g = deferred_gatherer(variant_store(), stub, max_calls=6)
+        deterministic = g.gather(TWO_TARGETS)
+        with self.assertRaises(LocatorDown) as raised:
+            g.locate(g.deferred_keys())
+        self.assertIs(raised.exception, down)
+        self.assertEqual(invocations(stub), [("interest_expense", "VJC23C"), ("interest_expense", "VJC23C1")])
+        self.assertEqual(g.locator_remaining(), 4)
+        self.assertEqual(g.deferred_keys(), (COGS,))  # never attempted: kept
+        self.assertEqual(g.log, deterministic)  # nothing completed: the deterministic logs stand
+        self.assertEqual(list(g.facts), list(g.facts_for([IE, COGS])))
+        with self.assertRaises(KeyError):
+            g.locate([IE])  # an attempted snapshot never runs again
+        self.assertEqual(len(stub.calls), 2)
+        self.assertEqual(g.demand(g.deferred_keys()), 3)
+        (cogs,) = g.locate([COGS])  # the unattempted target locates under the remaining cap
+        self.assertEqual(invocations(stub)[2:], [("cost_of_goods_sold", d) for d in ("VJC23C", "VJC23C1", "VJC23C2")])
+        self.assertEqual((cogs.tool, g.locator_remaining(), g.deferred_keys()), ("extractor", 1, ()))
+
+    def test_locator_errors_still_become_not_found(self):
+        def timeout(prompt):
+            raise TimeoutError("secret")
+
+        inline = deferred_gatherer(self.one_doc_store(), LlmCellLocator(timeout), defer_locator=False)
+        inline.gather(TWO_TARGETS)
+        g = deferred_gatherer(self.one_doc_store(), LlmCellLocator(timeout))
+        g.gather(TWO_TARGETS)
+        located = g.locate(g.deferred_keys())
+        self.assertIn("llm_fallback_error:TimeoutError", located[0].warnings)
+        self.assertEqual((g.log, g.deferred_keys()), (inline.log, ()))
 
 
 if __name__ == "__main__":
