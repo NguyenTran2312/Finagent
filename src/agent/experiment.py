@@ -35,6 +35,8 @@ from src.agent.types import AgentConfig, AgentRun
 from src.extraction.retrieval import RankedTable, TableRetriever
 
 SYSTEMS = ("advanced_rag", "agentic_rag")
+ADAPTIVE_SYSTEMS = ("fixed_adaptive_rag", "dynamic_agentic_rag")  # orchestrated: config.settings
+ALL_SYSTEMS = SYSTEMS + ADAPTIVE_SYSTEMS
 ADAPTIVE_FIELDS = ("max_plan_repairs", "max_repairs", "max_gather_rounds")
 _LOG = logging.getLogger(__name__)
 
@@ -44,12 +46,14 @@ _SHARED = AgentConfig(retriever_mode="hybrid_rerank", locator_enabled=True, max_
 _ADAPTIVE: dict[str, dict[str, int]] = {
     "advanced_rag": {"max_plan_repairs": 0, "max_repairs": 0, "max_gather_rounds": 0},
     "agentic_rag": {"max_plan_repairs": 1, "max_repairs": 3, "max_gather_rounds": 2},
+    "fixed_adaptive_rag": {"max_plan_repairs": 1, "max_repairs": 3, "max_gather_rounds": 2},
+    "dynamic_agentic_rag": {"max_plan_repairs": 1, "max_repairs": 3, "max_gather_rounds": 2},
 }
 
 
 def experiment_config(system: str) -> AgentConfig:
     if system not in _ADAPTIVE:
-        raise ValueError(f"system must be one of {SYSTEMS}, got {system!r}")
+        raise ValueError(f"system must be one of {ALL_SYSTEMS}, got {system!r}")
     return dataclasses.replace(_SHARED, **_ADAPTIVE[system])
 
 
@@ -316,6 +320,15 @@ def _file_identity(path: Path) -> dict[str, object]:
     return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
+def _refuse_adaptive(system: str) -> None:
+    """Temporary guard of ``run_manifest`` and ``open_runner`` until the orchestrator and manifest-v4
+    provenance are wired (plan Task 14): an adaptive system would otherwise run the legacy agent and
+    be recorded under its own name."""
+    if system in ADAPTIVE_SYSTEMS:
+        raise ValueError(f"{system}: adaptive execution is not yet supported "
+                         "(no orchestrator or manifest-v4 provenance is wired)")
+
+
 def run_manifest(system: str, *, model: str, temperature: float | None, seed: int | None,
                  pricing: Pricing | None, questions: Path, db: Path, bm25_dir: Path,
                  chroma_dir: Path, repo_root: Path, bm25_name: str = "bm25-table",
@@ -329,6 +342,7 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
     ParaphraseSettings the agent's paraphraser uses (None: resolved now from the environment);
     pass the manifest to ``open_runner(manifest=...)``, which gives the paraphraser exactly these.
     """
+    _refuse_adaptive(system)
     import inspect
 
     from config.settings import DENSE_MODEL_NAME, RERANK_MODEL_NAME, RRF_CONSTANT
@@ -528,6 +542,7 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
     given, exploratory use): ``paraphrase_settings`` or, if None, the settings resolved now from
     the environment, and an omitted ``temperature`` or ``seed`` is None (provider default). Either
     way the paraphraser never re-reads the environment later."""
+    _refuse_adaptive(system)
     config = experiment_config(system)
     if semantic is None:
         from src.semantic import default_layer
