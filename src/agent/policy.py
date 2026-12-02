@@ -1,10 +1,13 @@
-"""Policies over the orchestrator's legal actions, and the O1 observation (spec §4.3, §9.2).
+"""Policies over the orchestrator's legal actions, and the O1 observation (spec §4.3, §5.5, §9.2).
 
 A policy only chooses among the legal actions Python computed (``orchestrator.legal_actions``). The Fixed policy
-is the deterministic Python default of §9.2. The observation exposes exactly the §4.3 fields, built from shared
-components; it never carries values, row labels, candidates, raw text, gate messages, code or claims.
+is the deterministic Python default of §9.2. The Dynamic policy (``LlmPolicy``) asks the injected LLM to choose,
+showing it the O1 observation only, and validates every reply in Python. The observation exposes exactly the §4.3
+fields, built from shared components; it never carries values, row labels, candidates, raw text, gate messages,
+code or claims.
 
-Nothing here makes an LLM call or changes any state.
+Only ``LlmPolicy.choose`` makes LLM calls (decision calls, through the LLM it is given). Nothing here changes any
+state of the run: the agent (``src.agent.adaptive``) logs, spends and executes the choice.
 """
 
 from __future__ import annotations
@@ -15,10 +18,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Protocol, get_args, get_type_hints, runtime_checkable
 
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
+
 from src.agent.authorization import EffectiveContext
 from src.agent.evidence import Classification, InvalidCheck
 from src.agent.gather import Key
 from src.agent.guard import Element
+from src.agent.llm import LlmMalformedOutput, StructuredLlm
 from src.agent.metrics import MetricMapping
 from src.agent.orchestrator import (
     ACTIONS,
@@ -122,7 +128,139 @@ class FixedPolicy:
         return default_choice(fork, legal, eligible)
 
 
-# --- observation (O1, §4.3) -----------------------------------------------------------------------------------
+# --- the Dynamic policy (§5.5, §9.1 E2) ------------------------------------------------------------------------
+class OrchestratorDecision(BaseModel):
+    """The orchestrator's reply. Strict fields: a lax ``int`` would turn ``True``, ``1.0`` and ``"1"`` into ``1``
+    when LangChain validates the tool-call arguments; strict ones raise ``ValidationError``, which ``openai_llm``
+    reports as ``LlmMalformedOutput`` (an invalid output). Range, duplicate, targets-only-for-``locate`` and
+    legality checks are ``LlmPolicy``'s; strictness replaces none of them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: StrictStr
+    targets: list[StrictInt] = Field(default_factory=list)
+
+
+_INSTRUCTIONS = """\
+You are the orchestrator of a financial question-answering agent. The agent stopped at a decision point (a fork)
+and computed the actions that are legal there. Choose exactly one of them.
+
+Actions:
+- repair_plan: ask the planner for a corrected plan, with the validator's feedback.
+- replan: ask the planner for a new plan, with feedback built from the observation.
+- gather: retrieve the evidence the latest attempt declared and the cache lacks, then re-run its calculation.
+- locate: run the cell locator on some of the locator targets.
+- solve: write the first calculation of the active plan.
+- repair: write a new calculation for the active plan.
+- refuse: end the run without an answer; the agent states the reason.
+
+Reply with `action`, one of the legal actions spelled exactly as listed. For `locate` only, also reply with
+`targets`: a non-empty list of distinct `index` values of the observation's locator targets. For every other
+action, `targets` is empty. The observation below is the agent's state at this fork."""
+
+# §5.5: the Python-built notice of a re-ask. It names the problem class only and never echoes the reply.
+_NOTICES = MappingProxyType({
+    "malformed": "Your previous reply could not be parsed as a decision.",
+    "illegal": "Your previous reply chose an action that is not one of the legal actions.",
+    "no_targets": "Your previous reply chose locate without targets.",
+    "bad_targets": "Your previous reply gave target indices that are repeated or not in the locator targets.",
+    "extra_targets": "Your previous reply gave targets for an action other than locate.",
+})
+
+
+def decision_prompt(observation: dict, notice: str | None) -> str:
+    """The fixed instructions, the legal actions, then ``render(observation)`` between the lines
+    ``<observation>`` and ``</observation>`` (P12), then the notice when re-asking."""
+    if notice is not None and type(notice) is not str:
+        raise TypeError("notice must be a str or None")
+    legal = ", ".join(observation["legal"])
+    prompt = f"{_INSTRUCTIONS}\n\nLegal actions: {legal}\n\n<observation>\n{render(observation)}\n</observation>"
+    return prompt if notice is None else f"{prompt}\n\n{notice}"
+
+
+def _notice(problem: str) -> str:
+    return f"{_NOTICES[problem]} Reply again with exactly one of the legal actions."
+
+
+class LlmPolicy:
+    """§9.1 E2: the LLM chooses among the legal actions at a fork; Python validates the reply (§5.5).
+
+    A reply is valid only if ``action`` is exactly one of ``legal``, and ``targets`` is non-empty, duplicate-free
+    and in range of the eligible targets for ``locate``, empty otherwise. ``LlmMalformedOutput`` (or a reply that
+    is not an ``OrchestratorDecision``) is an invalid output. An invalid output is re-asked with a Python-built
+    notice, at most ``max_reasks`` times; then ``OrchestratorInvalid(1 + max_reasks)`` is raised, which the agent
+    turns into ``refuse(orchestrator_invalid)``. The default action is never substituted.
+
+    ``calls`` counts every decision call, incremented before the call starts, so a failed call counts. A provider
+    failure (``LlmUnavailable`` other than ``LlmMalformedOutput``) and any unexpected exception propagate
+    unchanged. A returned ``Choice`` carries ``reasks``, the re-asks this decision needed (``1 + reasks`` calls).
+    """
+
+    decider = "llm"
+
+    def __init__(self, llm: StructuredLlm, max_reasks: int):
+        if not callable(llm):
+            raise TypeError("llm must be a structured LLM callable")
+        if _count(max_reasks, "max_reasks") > 1:
+            raise ValueError(f"max_reasks must be 0 or 1 (§5.5), got {max_reasks}")
+        self._llm = llm
+        self._max_reasks = max_reasks
+        self.calls = 0
+
+    def choose(self, fork: str, legal: tuple[str, ...], observation: dict, eligible: tuple[Key, ...]) -> Choice:
+        _check_question(fork, legal, observation, eligible)
+        notice = None
+        for reasks in range(self._max_reasks + 1):
+            prompt = decision_prompt(observation, notice)
+            self.calls += 1
+            try:
+                reply = self._llm(prompt, OrchestratorDecision)
+            except LlmMalformedOutput:
+                problem, choice = "malformed", None
+            else:
+                problem, choice = _validate(reply, legal, eligible)
+            if problem is None:
+                return Choice(choice.action, choice.targets, reasks)
+            notice = _notice(problem)
+        raise OrchestratorInvalid(self._max_reasks + 1)
+
+
+def _check_question(fork: str, legal: tuple[str, ...], observation: dict, eligible: tuple[Key, ...]) -> None:
+    """The fork is one the agent consults a policy at, and the observation shows the same fork, legal actions and
+    (when ``locate`` is legal) the eligible targets in the same order, so a target index names ``eligible[i]``."""
+    _fork(fork)
+    if len(check_legal(legal)) < 2:
+        raise ValueError("a policy is consulted only at a fork with two or more legal actions (§5.1)")
+    if type(eligible) is not tuple:
+        raise TypeError("eligible must be a tuple of keys")
+    if len(set(map(check_key, eligible))) != len(eligible):
+        raise ValueError("eligible targets must be distinct")
+    if not isinstance(observation, dict) or observation.get("fork") != fork \
+            or observation.get("legal") != list(legal):
+        raise ValueError("the observation must show this fork and its legal actions")
+    if "locate" in legal:
+        shown = [(t["leaf"], t["ticker"], t["year"], t["scope"]) for t in observation["locator"]["targets"]]
+        if not eligible or shown != list(eligible):
+            raise ValueError("locate needs the eligible targets, shown in the observation in the same order")
+
+
+def _validate(reply: object, legal: tuple[str, ...], eligible: tuple[Key, ...]) -> tuple[str | None, Choice | None]:
+    """``(None, choice)`` for a valid reply, else ``(problem, None)``. Nothing is coerced."""
+    if not isinstance(reply, OrchestratorDecision):
+        return "malformed", None
+    if reply.action not in legal:
+        return "illegal", None
+    if reply.action != "locate":
+        return ("extra_targets", None) if reply.targets else (None, Choice(reply.action))
+    if not reply.targets:
+        return "no_targets", None
+    indices = reply.targets
+    if len(set(indices)) != len(indices) or not all(0 <= i < len(eligible) for i in indices):
+        return "bad_targets", None
+    return None, Choice("locate", tuple(eligible[i] for i in sorted(indices)))  # canonical order (§5.1)
+
+
+# --- observation (O1, §4.3)-----------------------------------------------------------------------------------
 @dataclass(frozen=True)
 class PlanView:
     """A plan version as O1 shows it: its status, the reason it was superseded or rejected, ``no_progress``."""
