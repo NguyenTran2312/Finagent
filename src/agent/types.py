@@ -80,3 +80,4 @@ class AgentRun:
     llm_calls: int
     seconds: float
     evidence: tuple[LeafLog, ...] = ()  # every leaf outcome gathered during the run, in order
+    orchestration: Mapping[str, object] | None = None  # adaptive arms only: the P7 orchestration record

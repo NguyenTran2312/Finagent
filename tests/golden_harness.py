@@ -29,7 +29,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from config.settings import ParaphraseSettings
+from config.settings import OrchestratorConfig, ParaphraseSettings
+from src.agent.adaptive import AdaptiveAgent
 from src.agent.agent import ReasoningAgent
 from src.agent.experiment import (
     ExperimentRunner,
@@ -43,6 +44,7 @@ from src.agent.experiment import (
 )
 from src.agent.llm import CountingLlm, LlmUnavailable
 from src.agent.metrics import MetricChoice, MetricChoices
+from src.agent.policy import FixedPolicy
 from src.agent.solver import NeedModel
 from src.extraction.extractor import LeafExtractor
 from src.extraction.llm_fallback import CellPointer, PointerAnswer
@@ -213,6 +215,29 @@ def reasoning_agent(system: str, llm: CountingLlm, store, retriever) -> Reasonin
 
     return ReasoningAgent(paraphraser, layer.tree, layer.templates, extractor_factory, llm,
                           experiment_config(system), semantic=layer)
+
+
+# The orchestrator of each adaptive arm, as literal objects (no environment read).
+FIXTURE_ORCHESTRATOR = {
+    "fixed_adaptive_rag": OrchestratorConfig(policy="python_default", max_replans=1, max_reasks=1),
+    "dynamic_agentic_rag": OrchestratorConfig(policy="llm", max_replans=1, max_reasks=1),
+}
+
+
+def adaptive_agent(system: str, llm: CountingLlm, store, retriever) -> AdaptiveAgent:
+    """``reasoning_agent``'s wiring with ``AdaptiveAgent`` and ``FIXTURE_ORCHESTRATOR[system]``."""
+    orchestrator = FIXTURE_ORCHESTRATOR[system]
+    if orchestrator.policy != "python_default":
+        raise ValueError(f"{system}: the llm policy is Task 12")
+    layer = default_layer()
+    paraphraser = QueryParaphraser(lambda prompt: llm(prompt, QueryPlan), provider_errors=(LlmUnavailable,),
+                                   semantic=layer, settings=ParaphraseSettings())
+
+    def extractor_factory(locator):
+        return LeafExtractor(store, layer.tree, layer.templates, fallback=locator, retriever=retriever)
+
+    return AdaptiveAgent(paraphraser, layer.tree, layer.templates, extractor_factory, llm,
+                         experiment_config(system), orchestrator, semantic=layer, policy=FixedPolicy())
 
 
 def _json(value):

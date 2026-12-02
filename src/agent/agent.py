@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from src.agent.answer import answer_text, leaf_detail, need_detail, refusal_text
 from src.agent.gather import Gatherer
 from src.agent.llm import CountingLlm, LlmUnavailable
-from src.agent.metrics import _template_for, map_metrics
+from src.agent.metrics import MetricMapping, _template_for, map_metrics
 from src.agent.present import answer_data, gather_data, metrics_data, plan_data, solve_data
 from src.agent.solver import Attempt, build_context, solve
 from src.agent.types import AgentConfig, AgentRun, DataNeed, LeafLog, StepEvent
@@ -105,18 +105,9 @@ class ReasoningAgent:
         plan = self._plan(question, qa_history, emit)
         mappings, tree = map_metrics(plan, self._semantic, self._llm)
         emit("metrics", metrics_data(mappings))
-        unmapped = [sq for sq, m in zip(plan.subqueries, mappings) if m.node_id is None]
+        unmapped = _unmapped_lines(plan, mappings, self._templates)
         if unmapped:
-            by_id = {m.subquery_id: m for m in mappings}
-            lines = []
-            for sq in unmapped:
-                text = sq.metric_text or sq.metric or sq.question
-                if by_id[sq.id].how == "inapplicable":
-                    template = _template_for(self._templates, sq.ticker)
-                    lines.append(f"{sq.id}: {text} — chỉ tiêu không áp dụng cho mẫu báo cáo {template}")
-                else:
-                    lines.append(f"{sq.id}: {text}")
-            raise _refuse("metric_unmapped", lines)
+            raise _refuse("metric_unmapped", unmapped)
 
         config, llm = self._config, self._llm
         locator = (LlmCellLocator(lambda p: llm(p, PointerAnswer), llm_errors=(LlmUnavailable,))
@@ -170,6 +161,21 @@ class ReasoningAgent:
         if missing:
             raise _refuse("plan_invalid", missing)
         return plan
+
+
+def _unmapped_lines(plan: QueryPlan, mappings: Sequence[MetricMapping], templates: TickerTemplates) -> list[str]:
+    """The ``metric_unmapped`` detail lines: one per subquery without a node, in subquery order."""
+    unmapped = [sq for sq, m in zip(plan.subqueries, mappings) if m.node_id is None]
+    by_id = {m.subquery_id: m for m in mappings}
+    lines = []
+    for sq in unmapped:
+        text = sq.metric_text or sq.metric or sq.question
+        if by_id[sq.id].how == "inapplicable":
+            template = _template_for(templates, sq.ticker)
+            lines.append(f"{sq.id}: {text} — chỉ tiêu không áp dụng cho mẫu báo cáo {template}")
+        else:
+            lines.append(f"{sq.id}: {text}")
+    return lines
 
 
 def _missing_fields(sq, semantic: SemanticLayer) -> list[str]:

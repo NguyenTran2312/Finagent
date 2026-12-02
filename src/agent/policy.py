@@ -61,19 +61,45 @@ _CHECKS = get_args(InvalidCheck)
 
 @dataclass(frozen=True)
 class Choice:
-    """A policy's choice: an action and, for ``locate`` only, its non-empty target subset."""
+    """A policy's choice: an action and, for ``locate`` only, its non-empty target subset.
+
+    ``reasks``: the re-asks (§5.5) the decider needed before this valid reply, so the decision took
+    ``1 + reasks`` decision calls and its first reply was valid exactly when ``reasks`` is 0 (P6 ``valid``).
+    Always 0 for a Python decider."""
 
     action: str
     targets: tuple[Key, ...] | None = None
+    reasks: int = 0
 
     def __post_init__(self) -> None:
         if self.action not in ACTIONS:
             raise ValueError(f"action must be one of {ACTIONS}, got {self.action!r}")
         check_targets(self.action, self.targets)
+        _count(self.reasks, "reasks")
+
+
+class OrchestratorInvalid(Exception):
+    """§5.5: the decider's output stayed invalid after its last re-ask. ``calls`` is the number of decision calls
+    it made at the fork (the first reply and every re-ask). The agent logs the fork, ends the run with
+    ``refuse(orchestrator_invalid)`` and never substitutes the default action."""
+
+    def __init__(self, calls: int):
+        if _count(calls, "calls") < 1:
+            raise ValueError("an invalid output needs at least one decision call")
+        super().__init__(f"invalid orchestrator output after {calls} decision call(s)")
+        self.calls = calls
 
 
 @runtime_checkable
 class Policy(Protocol):
+    """``choose`` returns a legal ``Choice`` or raises ``OrchestratorInvalid``; it never substitutes a default.
+
+    An ``llm`` decider also exposes ``calls: int``, its running count of decision calls, incremented when each call
+    starts (a call that fails, e.g. with ``LlmUnavailable``, included). The agent reads it around every ``choose``,
+    so calls and re-asks made before an exception propagates stay accounted (P7). A returned ``Choice`` must agree
+    with it (``1 + reasks`` calls), as must ``OrchestratorInvalid.calls``. A provider failure propagates unchanged;
+    it is never reported as ``OrchestratorInvalid``."""
+
     decider: str
 
     def choose(self, fork: str, legal: tuple[str, ...], observation: dict, eligible: tuple[Key, ...]) -> Choice: ...
