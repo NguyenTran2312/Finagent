@@ -25,6 +25,31 @@ reviewed revision 2 has SHA-256 `14b996aada71f28c1c12263da4a9958170798ffc00e51c0
 | M1 | revision 2 Task 1 Step 5 ran check G before the Step 6 commit existed when commits were authorized | the hash list is captured in both paths and verifies Task 1 (G-hash); the T1 commit becomes the G-commit baseline only after Step 7 re-verifies the committed goldens | Global Constraints, 0, 1, 16, A3 |
 | M2 | Task 13 adds the `orchestrator` block to adaptive records, but `tests/golden_harness.py`, which builds the adaptive `ExperimentRunner`, was not in its allowlist | Task 11 defines `FIXTURE_ORCHESTRATOR`; Task 13 allowlists the harness and passes the same object to `AdaptiveAgent` and `ExperimentRunner`; historical runner construction, stored goldens and assertions unchanged | 11, 13 |
 
+**Revision 4 (2026-12-02, Task 13 amendment).** The human owner authorized this narrow amendment in
+chat on 2026-12-02, together with spec amendment R8-A1. Revision 3 (commit `aebb1f7`, SHA-256
+`ed1fc0845e1da1b1ba3837666d03a107ce21954b9c63542677a92790aaa005ad`) stays the historical baseline.
+Only P7, P14, the Task 13 Interfaces and the Task 13 test list change. The same authorization
+extends the Task 13 allowlist to `tests/test_agent_isolation.py`, only so that its `Kept` wrapper
+delegates `locator_calls` to the wrapped agent. The extension is recorded in the progress ledger.
+
+| Item | Verified against | Change | Tasks |
+|---|---|---|---|
+| A1 | no approved channel recorded `CappedLocator.calls`: `PointerAnswer` stage counts and P14 rows count provider calls, and an invocation can make none (`llm_fallback.py:196-197`) or raise after being counted (`gather.py:36-37`); `LeafLog.tool` is not a count | adaptive records carry `telemetry.locator_calls` from `AdaptiveAgent.locator_calls` (Task 11), on the run and the error path; the sidecar stays one row per LLM call | 13 |
+
+**Revision 5 (2026-12-03, Task 13 re-review amendment).** The human owner authorized this narrow
+amendment in chat on 2026-12-03 and approved `orchestration: null` on an adaptive error record whose
+run failed before the controller initialized its question-scoped orchestration state. Revision 4
+(the reviewed Task 13 candidate, SHA-256
+`7281e20a55a5e335ba70a95906d78d3461b2ce95e5a3d6245fe8702d7426586c`) and Revisions 1–3 stay
+historical baselines. Only P7, the Task 15 Interfaces and the Task 15 test list change. The spec
+(R8, R8-A1) is unchanged: it defines no record schema, leaves the initial-gather boundary field to
+the builder (§10.5 A5) and makes a missing annotation leave only its own metrics unavailable
+(§10.5), which a null `orchestration` satisfies.
+
+| Item | Verified against | Change | Tasks |
+|---|---|---|---|
+| A2 | `AdaptiveAgent.orchestration` is reset to null at `run` start (`adaptive.py:182`) and set to the question record, in `_answer`'s `finally`, only once the controller created its state (`adaptive.py:190-192, 200-206`); on a propagated exception the runner writes that snapshot, or null when none exists (`experiment.py:544-550, 567-569`). P7 named only the mapping, and Task 15 did not separate a null `orchestration` from an absent one | P7: the mapping whenever the question state was initialized (normal return or propagated exception), null only before; never null for lost, invalid or discarded state, nothing substituted. Task 15: a null `orchestration` is unavailable (initial metrics `None`, never the whole log), never zero decisions, re-asks or budget use | 13, 15 |
+
 **Goal:** Add two opportunity-matched adaptive arms, Fixed Adaptive RAG (Python default policy) and
 Dynamic Agentic RAG E2 (LLM orchestrator over the O1 observation), on top of the unchanged Advanced
 RAG and legacy `agentic_rag`, together with the manifest v4 provenance and the backward-compatible
@@ -132,7 +157,7 @@ reviewer.
 | P4 | S1 step shapes: `draft_solution`, `declared_needs`, `precheck`, `execute`, `data_failure_fields` (Task 4). `solve()` composes them | Task 4 |
 | P5 | S6 returns `AcceptedContext(facts, inherited)`. `inherited` is the validator's own `inherited` map; `facts` is the validator's own `_facts(question)`, so the effective context uses the validator's recognition and adds no rule (§6.1) | Tasks 3, 7 |
 | P6 | Decision-log entry: `fork`, `legal`, `action`, `targets` (full keys or null), `decider` (`python_default`, `llm`), `valid` (first reply valid; always true for Python), `call` (Dynamic's decision-call index, else null), `digest` (SHA-256 of the canonical observation). A single-action fork is logged with decider `python_default` in both arms | Tasks 10–12 |
-| P7 | Adaptive records add two keys: `orchestrator` (the config block) and `orchestration` = `{"decisions": [...], "plans": [{"version", "status", "reason", "fingerprint", "execution_equivalent"}], "used": {"plan_repairs", "replans", "solves", "gathers"}, "reasks": int, "initial_retrieval_calls": int or null}`. `used` is the `Budget` spend counter. Advanced and legacy records get neither key | Tasks 11, 13 |
+| P7 | Adaptive records add two keys: `orchestrator` (the config block) and `orchestration` = `{"decisions": [...], "plans": [{"version", "status", "reason", "fingerprint", "execution_equivalent"}], "used": {"plan_repairs", "replans", "solves", "gathers"}, "reasks": int, "initial_retrieval_calls": int or null}`. `used` is the `Budget` spend counter. Advanced and legacy records get neither key. Revision 4 (A1): adaptive records also carry `telemetry.locator_calls` (strict int ≥ 0, `AdaptiveAgent.locator_calls`), on the run and the error path; Advanced and legacy records do not. Revision 5 (A2): `orchestration` is that mapping whenever the controller initialized its question-scoped state, on a normal return and, as the agent's question snapshot, on an error record after a propagated exception; it is `null` only on an adaptive error record whose run failed before that initialization. Null never stands for lost, invalid or discarded initialized state, and no decisions, plans or `used` values are substituted for it | Tasks 11, 13 |
 | P8 | A re-run of the same draft (after activation or `gather`) is emitted as a `solve` event whose `Attempt` keeps the draft's number. Attempt numbers count SolutionDraft calls across the run (G1, §7.2) | Task 11 |
 | P8a | **Adaptive telemetry (F2).** When `run.orchestration` is not `None`: `telemetry.solver_gather_rounds = orchestration["used"]["gathers"]`; `calculation.attempts` = the number of distinct attempt numbers among solve events; `verification.attempts` has one entry per distinct number, carrying the outcome and problems of that draft's last execution, in number order. Re-run history stays in `orchestration.decisions`. When it is `None` (Advanced, legacy), `run_record` is unchanged (`experiment.py:224-252`) | Task 13 |
 | P9 | A replan candidate with status `needs_clarification` is **rejected** (reason `clarify`), not terminal: the original plan already resolved the question. `unavailable` ends the run as `error` (§5.1) | Task 11 |
@@ -140,7 +165,7 @@ reviewer.
 | P11 | F2 `refuse` reason: `facts_missing`. After `locate`, F2 is re-evaluated (`locate` is no longer legal for that version). F2 opens again only if its condition still holds | Tasks 10, 11 |
 | P12 | Observation (O1) is a JSON-able dict rendered as canonical JSON (`sort_keys`, `ensure_ascii=False`, compact separators) between the lines `<observation>` and `</observation>` in the decision prompt. Locator targets carry an `index`; `locate` chooses indices, never keys | Tasks 10, 12 |
 | P13 | Initial-gather boundary: `AdaptiveAgent` takes an optional `retrieval_calls: Callable[[], int]`. `open_runner` passes `lambda: retrieval.calls` for adaptive systems. The record field is the number of retrieval calls the first accepted plan's initial gather made, counted from the start of the run | Tasks 11, 14 |
-| P14 | Per-call usage sidecar: `<out>.calls.jsonl`, one row per LLM call of every arm: `{"id", "index", "schema", "input_tokens", "output_tokens", "complete"}`. `complete` follows `_tokens_by_stage` (`experiment.py:496-507`): usage reported and no error. Token fields are null when the runner has no `TokenUsage`. `ExperimentRunner.last_calls` is a required attribute that `run_experiment.py` reads directly; no `getattr` fallback (F4) | Task 13 |
+| P14 | Per-call usage sidecar: `<out>.calls.jsonl`, one row per LLM call of every arm: `{"id", "index", "schema", "input_tokens", "output_tokens", "complete"}`. `complete` follows `_tokens_by_stage` (`experiment.py:496-507`): usage reported and no error. Token fields are null when the runner has no `TokenUsage`. `ExperimentRunner.last_calls` is a required attribute that `run_experiment.py` reads directly; no `getattr` fallback (F4). Revision 4 (A1): locator invocations are not LLM calls and never enter the sidecar; sidecar-to-record reconciliation covers the LLM fields only | Task 13 |
 | P15 | Scorer outputs added by this plan (initial-retrieval split, available-row counts, bootstrap) are emitted for version-4 runs only. Version 1–3 and unmanifested outputs stay byte-identical (§10.5 "Historical reports are reproduced exactly"); a Task 1 golden pins this | Task 15 |
 | P16 | Bootstrap output key `paired_bootstrap`: `{"metric": "answer_accuracy", "difference", "low", "high", "questions", "resamples", "seed", "level": 0.95}`. Percentile rule: sort the resampled differences `d`; `low = d[floor(0.025·R)]`, `high = d[ceil(0.975·R) − 1]`. CLI `--bootstrap-seed` (default 0) and `--bootstrap-resamples` (default 10000). Official values are fixed at the protocol freeze (§10.2) | Task 15 |
 | P17 | **Recommended for approval.** Golden path normalization, restricted to environment-dependent paths. Fixture inputs (question file, corpus stub, BM25 manifest and pickle stubs, Chroma dir) are written under one temp root with fixed bytes and `os.utime(path, ns=(1_700_000_000_000_000_000,) * 2)`. Normalization replaces the temp-root prefix by `<inputs>` **only** in these values: manifest `dataset.path`, `corpus.path`, `bm25.pickle.path`, `chroma.path`; scorer `summary.json` `gold.path`, `runs.*`, `db`. A value outside that list, or one in it that does not start with the temp root, is compared raw. Sizes, `mtime_ns`, SHA-256 values, names, the semantic block, planner settings, config, model, sampling and every record field are compared unchanged; nothing is dropped. Records and `scores.jsonl` carry no input path and are not normalized | Task 1 |
@@ -1070,6 +1095,9 @@ class IsolationTest(unittest.TestCase):                                  # §11.
   - `ExperimentRunner(..., orchestrator: OrchestratorConfig | None = None)`; `record["orchestrator"]`
     = `orchestrator.model_dump()` for adaptive runners in both the run and the error path;
     `last_calls: list[dict]`, always set by `run`, holds this question's rows.
+    Revision 4 (A1): for adaptive runners (`orchestrator` given), `record["telemetry"]["locator_calls"]`
+    = the agent's `locator_calls` read after `run` returns or raises, in both paths; a missing,
+    null, boolean or negative value raises (no zero substituted). Unorchestrated records are unchanged.
   - `run_record`: when `run.orchestration is not None`, adds `orchestration` and applies P8a to
     `telemetry.solver_gather_rounds`, `calculation.attempts` and `verification.attempts`;
     otherwise every line of `experiment.py:224-252` is unchanged.
@@ -1104,6 +1132,14 @@ def test_every_llm_call_is_attributed_to_a_stage_including_orchestrator(self):  
 def test_usage_rows_sum_to_record_totals_for_every_arm(self):                     # §11.7
 def test_resume_drops_usage_rows_of_unfinished_questions(self):                  # Review Focus 4
 def test_run_experiment_writes_one_usage_row_per_call(self):                     # FakeRunner subclass with rows
+# Revision 4 (A1): telemetry.locator_calls
+def test_locator_calls_count_found_and_providerless_invocations(self):           # success; no provider call
+def test_locator_calls_survive_failed_and_raised_invocations(self):              # failed call; error record
+def test_locator_calls_are_zero_when_location_is_disabled(self):
+def test_locator_calls_reset_per_question(self):
+def test_missing_or_invalid_adaptive_counter_raises(self):                       # None, bool, negative, absent
+def test_advanced_and_legacy_records_have_no_locator_calls(self):
+# tests/test_agent_isolation.py: Kept delegates locator_calls; Fixed and Dynamic records stay equal (not stripped)
 ```
 
 - [ ] **Step 2: Run** `tests.test_agent_factory`, `tests.test_agent_experiment`. Expected: FAIL on
@@ -1229,6 +1265,12 @@ def test_invalid_variable_is_a_parser_error(self):                  # "1.5" → 
     `record["retrieval"][:b]` where `b = record["orchestration"]["initial_retrieval_calls"]`, the
     whole log when the record has no `orchestration`, and `None` when `b` is null. `b` must be an
     `int` (not `bool`) with `0 ≤ b ≤ len(retrieval)`, else `SystemExit` naming the record id.
+    Revision 5 (A2): "no `orchestration`" means the key is absent (Advanced, legacy). An
+    `orchestration` that is present and null (an adaptive error record that failed before its
+    question state existed, P7) is unavailable: both initial metrics are `None` and leave their
+    denominators, never the whole log. A present value that is neither null nor a P7 mapping is a
+    `SystemExit` naming the record id. No consumer reads a null `orchestration` as zero decisions,
+    re-asks or `used` budget; it is counted as unavailable.
   - `summarize(rows, *, version: int | None = None)`: version 4 adds the initial-retrieval means and
     `available_rows: {metric: count}` for `doc_hit`, `doc_recall`, `faithful`, `citation_correct`,
     `citation_page_precision`, each `recall@K`, `precision@K` and initial metric.
@@ -1245,6 +1287,7 @@ def test_bootstrap_uses_answerable_common_questions_only(self):
 def test_advanced_initial_equals_cumulative(self):
 def test_adaptive_initial_uses_the_marked_prefix(self):
 def test_bad_initial_boundary_is_refused(self):                        # Review Focus 5
+def test_null_orchestration_makes_initial_metrics_unavailable(self):   # Revision 5 (A2)
 def test_new_systems_and_reason_codes_are_listed(self):                # evidence_omitted, orchestrator_invalid
 def test_without_db_doc_metrics_computed_db_metrics_null(self):
 def test_v4_empty_gold_documents(self):                                # doc_* and citation_correct None; page precision computed

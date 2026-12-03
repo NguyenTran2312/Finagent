@@ -169,6 +169,14 @@ class AdaptiveAgent(ReasoningAgent):
         raises. None before the first run."""
         return self._locator_calls
 
+    @property
+    def orchestration(self) -> dict | None:
+        """The P7 orchestration record of the latest ``run``: the question snapshot ``AgentRun.orchestration``
+        carries, set when the controller's question state ends in every terminal state, a propagated exception
+        included, so a runner can read it after ``run`` raises. Reset to None when a run starts; None before the
+        first run and when a run raised before the question state existed (nothing is substituted)."""
+        return self._orchestration
+
     def run(self, question, qa_history=(), on_event=None) -> AgentRun:
         """``ReasoningAgent.run`` with the P7 orchestration record (runs are sequential, as for ``llm.calls``)."""
         self._orchestration = None

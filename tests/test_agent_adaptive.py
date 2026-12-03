@@ -988,6 +988,47 @@ class LocatorAccountingTest(unittest.TestCase):  # review F1: authoritative loca
         self.assertEqual(schemas(h), ["QueryPlan", "PointerAnswer"])
 
 
+class OrchestrationSnapshotTest(unittest.TestCase):  # Task 13 review finding 1: P7 on a propagated exception
+    def test_snapshot_survives_a_propagated_exception_and_resets_per_run(self):
+        for decider, orchestrator in (("python_default", FIXED_ORCH), ("llm", LLM_ORCH)):
+            with self.subTest(decider):
+                initial = iter([0, 0, RuntimeError("boundary probe failed"), 0, 0])  # start, P13 boundary
+
+                def initial_retrieval_calls():  # the controller reads it before it creates the question state
+                    step = next(initial)
+                    if isinstance(step, Exception):
+                        raise step
+                    return step
+
+                policy = ScriptedLlmPolicy(("gather", 0), ("repair", 0), ("gather", 0)) if decider == "llm" else None
+                h = build(ACB_PLAN, sol(AVG_CODE, "1", AVG_NEED), RuntimeError("later solver failure"),
+                          ACB_PLAN, sol(AVG_CODE, AVG_VALUE, AVG_NEED), orchestrator=orchestrator, policy=policy,
+                          retrieval_calls=initial_retrieval_calls)
+                self.assertIsNone(h.agent.orchestration)  # before the first run
+                with self.assertRaisesRegex(RuntimeError, "later solver failure"):  # propagates unchanged
+                    h.agent.run(Q_ACB)
+                snapshot = h.agent.orchestration
+                self.assertEqual(set(snapshot), {"decisions", "plans", "used", "reasks", "initial_retrieval_calls"})
+                self.assertEqual([(d["fork"], d["action"], d["decider"], d["call"]) for d in snapshot["decisions"]],
+                                 [("F3", "gather", decider, None if decider == "python_default" else 0),
+                                  ("F4", "repair", decider, None if decider == "python_default" else 1)])
+                self.assertEqual(snapshot["used"], dict(USED_NONE, solves=2, gathers=1))  # spent before the raise
+                self.assertEqual((snapshot["reasks"], snapshot["initial_retrieval_calls"]), (0, 0))
+                self.assertEqual([p["status"] for p in snapshot["plans"]], ["active"])
+                self.assertEqual(json.loads(json.dumps(snapshot, allow_nan=False)), snapshot)  # plain JSON data
+                self.assertEqual(schemas(h), ["QueryPlan", "SolutionDraft", "SolutionDraft"])
+                self.assertEqual(h.agent.locator_calls, 0)
+                with self.assertRaisesRegex(RuntimeError, "boundary probe failed"):  # no question state yet
+                    h.agent.run(Q_ACB)
+                self.assertIsNone(h.agent.orchestration)  # reset when the run started: nothing of question 1
+                self.assertEqual((h.agent.locator_calls, len(h.calls)), (0, 3))  # and no LLM call
+                run = h.agent.run(Q_ACB)
+                self.assertEqual(run.status, "answered", run.text)
+                self.assertEqual(h.agent.orchestration, run.orchestration)  # the returned record, unchanged
+                self.assertEqual(forks(run), [("F3", "gather")])
+                self.assertEqual(run.orchestration["used"], dict(USED_NONE, solves=1, gathers=1))
+
+
 class RepeatedFlagTest(unittest.TestCase):  # review F3: §5.4 code key of each execution, not of the draft's first
     def test_avg_balance_rerun_after_gather_is_not_repeated(self):
         policy = ScriptedPolicy(("F3", "repair"), ("F3", "gather"), ("F4", "refuse"))

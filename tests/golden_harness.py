@@ -33,6 +33,7 @@ from config.settings import OrchestratorConfig, ParaphraseSettings
 from src.agent.adaptive import AdaptiveAgent
 from src.agent.agent import ReasoningAgent
 from src.agent.experiment import (
+    ADAPTIVE_SYSTEMS,
     ExperimentRunner,
     Pricing,
     RetrievalCounter,
@@ -44,7 +45,7 @@ from src.agent.experiment import (
 )
 from src.agent.llm import CountingLlm, LlmUnavailable
 from src.agent.metrics import MetricChoice, MetricChoices
-from src.agent.policy import FixedPolicy
+from src.agent.policy import FixedPolicy, LlmPolicy
 from src.agent.solver import NeedModel
 from src.extraction.extractor import LeafExtractor
 from src.extraction.llm_fallback import CellPointer, PointerAnswer
@@ -225,10 +226,21 @@ FIXTURE_ORCHESTRATOR = {
 
 
 def adaptive_agent(system: str, llm: CountingLlm, store, retriever) -> AdaptiveAgent:
-    """``reasoning_agent``'s wiring with ``AdaptiveAgent`` and ``FIXTURE_ORCHESTRATOR[system]``."""
+    """``reasoning_agent``'s wiring with ``AdaptiveAgent``, ``FIXTURE_ORCHESTRATOR[system]`` and the Fixed policy."""
+    if FIXTURE_ORCHESTRATOR[system].policy != "python_default":
+        raise ValueError(f"{system}: adaptive_agent builds the Fixed arm; the llm policy (Task 12) is dynamic_agent's")
+    return _adaptive(system, llm, store, retriever, FixedPolicy())
+
+
+def dynamic_agent(system: str, llm: CountingLlm, store, retriever) -> AdaptiveAgent:
+    """``adaptive_agent``'s wiring for the Dynamic arm: ``LlmPolicy`` over the agent's own counted LLM (plan Task 13)."""
     orchestrator = FIXTURE_ORCHESTRATOR[system]
-    if orchestrator.policy != "python_default":
-        raise ValueError(f"{system}: the llm policy is Task 12")
+    if orchestrator.policy != "llm":
+        raise ValueError(f"{system}: dynamic_agent builds the llm policy only")
+    return _adaptive(system, llm, store, retriever, LlmPolicy(llm, orchestrator.max_reasks))
+
+
+def _adaptive(system: str, llm: CountingLlm, store, retriever, policy) -> AdaptiveAgent:
     layer = default_layer()
     paraphraser = QueryParaphraser(lambda prompt: llm(prompt, QueryPlan), provider_errors=(LlmUnavailable,),
                                    semantic=layer, settings=ParaphraseSettings())
@@ -237,7 +249,11 @@ def adaptive_agent(system: str, llm: CountingLlm, store, retriever) -> AdaptiveA
         return LeafExtractor(store, layer.tree, layer.templates, fallback=locator, retriever=retriever)
 
     return AdaptiveAgent(paraphraser, layer.tree, layer.templates, extractor_factory, llm,
-                         experiment_config(system), orchestrator, semantic=layer, policy=FixedPolicy())
+                         experiment_config(system), FIXTURE_ORCHESTRATOR[system], semantic=layer, policy=policy)
+
+
+# The default ``build`` of each adaptive system; Advanced and legacy keep ``reasoning_agent``.
+ADAPTIVE_BUILDS = {"fixed_adaptive_rag": adaptive_agent, "dynamic_agentic_rag": dynamic_agent}
 
 
 def _json(value):
@@ -246,16 +262,18 @@ def _json(value):
 
 def run_scenario(system: str, name: str, *, build: Callable | None = None) -> dict:
     scenario = SCENARIOS[name]()
-    build = build if build is not None else reasoning_agent
+    build = build if build is not None else ADAPTIVE_BUILDS.get(system, reasoning_agent)
     recording = RecordingLlm(ScriptedLlm(*scenario.replies))
     usage = None if scenario.usage is None else TokenUsage()
     inner = recording if usage is None else _ReportingLlm(recording, usage, scenario.usage)
     stages, retrieval = StageCounter(inner, usage), RetrievalCounter()
     retriever = None if scenario.retriever is None else retrieval(scenario.retriever)
     agent = build(system, CountingLlm(stages), scenario.store, retriever)
+    # Adaptive systems only: the runner gets the very orchestrator object the agent was built with (plan M2).
+    adaptive = {"orchestrator": FIXTURE_ORCHESTRATOR[system]} if system in ADAPTIVE_SYSTEMS else {}
     runner = ExperimentRunner(system, agent, config=experiment_config(system), model=MODEL, stages=stages,
                               retrieval=retrieval, usage=usage, pricing=None, manifest_id=None,
-                              semantic_fingerprint=default_layer().fingerprint)
+                              semantic_fingerprint=default_layer().fingerprint, **adaptive)
     logger = logging.getLogger("src.agent.experiment")
     disabled, logger.disabled = logger.disabled, True
     try:

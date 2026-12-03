@@ -121,6 +121,14 @@ class Kept:
         kept = self
 
         class Agent:
+            @property
+            def locator_calls(self):  # the wrapped agent's authoritative counter (plan Task 13, revision 4)
+                return agent.locator_calls
+
+            @property
+            def orchestration(self):  # the wrapped agent's public P7 snapshot (Task 13 review finding 1)
+                return agent.orchestration
+
             def run(self, question, qa_history=()):
                 result = agent.run(question, qa_history)
                 kept.runs.append(result)

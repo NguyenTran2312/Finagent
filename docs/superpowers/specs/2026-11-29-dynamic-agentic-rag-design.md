@@ -6,6 +6,20 @@ freeze. This status paragraph is the only change from that approved text. It con
 Decisions 1–5 of the 2026-11-29 brainstorming session. Changing this document now needs a new
 human approval (`AGENTS.md` §5–§6).
 
+**Amendment R8-A1 (2026-12-02, post-freeze, plan Task 13).** The human owner authorized this
+narrow amendment in chat on 2026-12-02. The frozen R8 file at commit `13c5ffd` (SHA-256
+`43fc4c5391aa227d27342be03d6ab3d1d78c4aedcba28ccfb9b3f09787401174`) stays the historical
+baseline; this paragraph, its table and the two places marked R8-A1 below (§8.3, §11.7) are the
+only changes from it.
+Rationale: no approved record channel carried the authoritative locator invocation count. The
+`PointerAnswer` stage counts and the per-call usage sidecar count provider calls, and an invocation
+can make none (no table fits the prompt) or raise. `LeafLog.tool` is not a count. Advanced and legacy
+records, the sidecar and the scorer are unchanged.
+
+| Item | Change | Sections |
+|---|---|---|
+| A1 | Adaptive records carry `telemetry.locator_calls`, the authoritative locator invocation count, on the run and the error path | §8.3, §11.7 |
+
 **Revision R1 (same day).** Addresses the first independent review (REVISION REQUIRED, findings
 F1–F7). Decisions 1–5 and the E2 direction are unchanged.
 
@@ -817,7 +831,7 @@ call.
 | Planner calls (QueryPlan) | ≤ 1 + `Q_p` + `Q_r` | `StageCounter` by schema (`experiment.py:64-90`) |
 | Mapping calls (MetricChoices) | ≤ 1 per plan version | same |
 | Solver calls (SolutionDraft) | ≤ `Q_s`, across all plan versions | same |
-| Locator calls (PointerAnswer) | ≤ 6 invocations (one per document, §5.1) | same; `CappedLocator` |
+| Locator calls (PointerAnswer) | ≤ 6 invocations (one per document, §5.1) | same; `CappedLocator`. Adaptive arms (R8-A1): `CappedLocator.calls` recorded as `telemetry.locator_calls`, a strict int ≥ 0 counting started invocations (no provider call, failed or raised included; `locator_skipped` excluded; 0 when the locator is disabled or no Gatherer exists), on the run and the error path; never derived from `LeafLog.tool`, provider calls or usage. Advanced and legacy records do not carry it |
 | Orchestrator calls (new schema) | ≤ 2 × forks | same: a new schema appears automatically |
 | Retrieval calls | ≤ 2 × leaf requests (primary report plus next-year report) | `RetrievalCounter` |
 | Provider requests | ≤ 2 × logical calls (`max_retries = 1`, `llm.py:46`) | **not observable** |
@@ -1386,6 +1400,9 @@ Scenarios that trigger none of these must give equal behavioural fields.
 - **Budgets:**
   - every LLM call is attributed to a stage, the orchestrator schema included;
   - sidecar totals equal record totals.
+  - adaptive records carry the authoritative locator invocation count `telemetry.locator_calls`
+    (§8.3, R8-A1), reset per question and kept on the error path; locator invocations are not
+    LLM calls and never enter the sidecar.
 - **Termination:**
   - two invalid orchestrator outputs → `orchestrator_invalid`;
   - a duplicate plan → `no_progress`, quota consumed;
