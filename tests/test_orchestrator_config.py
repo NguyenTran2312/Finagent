@@ -304,18 +304,23 @@ class SystemsAndPresetsTest(_IsolatedEnvironment):
 
 
 class AdaptiveExecutionRefusedTest(unittest.TestCase):
-    """Until the orchestrator and manifest-v4 provenance are wired (plan Task 14), an adaptive system must not
-    run as the legacy agent or be recorded under its own name: both entry points refuse it before any effect."""
-
-    REFUSAL = "adaptive execution is not yet supported"
+    """The two adaptive-entry guards of Task 9 are replaced (plan Task 14): ``run_manifest`` and ``open_runner``
+    accept the adaptive systems only with their own orchestrator block, which reaches the agent and the runner; an
+    adaptive system never runs as the legacy agent or under a manifest without its block. Anything else is refused
+    before the LLM client or the agent is built. (Class name kept from Task 9.)"""
 
     def legacy_shaped_manifest(self, system):
-        """The misleading manifest the unguarded run_manifest wrote: this system, the agentic config, no
+        """The misleading manifest the unguarded Task 9 run_manifest wrote: this system, the agentic config, no
         orchestrator block."""
         return {"manifest_version": MANIFEST_VERSION, "system": system,
                 "config": dataclasses.asdict(experiment_config(system)),
                 "llm": {"model": "m", "temperature": None, "seed": None},
                 "semantic": {"fingerprint": "0" * 64}, "paraphrase": ParaphraseSettings().model_dump()}
+
+    def adaptive_manifest(self, system, **values):
+        """A version-4 manifest of ``system`` with its own orchestrator block (the loader's defaults, ``values``)."""
+        block = {"policy": ORCHESTRATOR_POLICIES[system], "max_replans": 1, "max_reasks": 1, **values}
+        return dict(self.legacy_shaped_manifest(system), orchestrator=block)
 
     def effects(self):
         """Patches of everything a run_manifest or open_runner call touches before it returns."""
@@ -326,45 +331,91 @@ class AdaptiveExecutionRefusedTest(unittest.TestCase):
         self.addCleanup(stack.close)
         return {name.rsplit(".", 1)[1]: stack.enter_context(mock.patch(name)) for name in names}
 
-    def assert_refused(self, call, system):
+    def assert_refused(self, call, *texts, allowed=()):
+        """``call(build)`` raises ValueError naming ``texts``; neither ``build`` nor any effect (except ``allowed``)
+        was called."""
         effects = self.effects()
         build = mock.Mock()
         with self.assertRaises(ValueError) as caught:
             call(build)
-        self.assertIn(system, str(caught.exception))
-        self.assertIn(self.REFUSAL, str(caught.exception))
+        for text in texts:
+            self.assertIn(text, str(caught.exception))
         build.assert_not_called()
         for name, patched in effects.items():
-            with self.subTest(effect=name):
-                patched.assert_not_called()
+            if name not in allowed:
+                with self.subTest(effect=name):
+                    patched.assert_not_called()
 
     def open(self, system, build, **kwargs):
         return open_runner(system, db=Path("missing.sqlite3"), bm25_dir=Path("missing-bm25"),
                            chroma_dir=Path("missing-chroma"), model="m", build=build, **kwargs)
 
-    def test_run_manifest_refuses_both_adaptive_systems_before_any_effect(self):
-        for system in ADAPTIVE_SYSTEMS:
-            with self.subTest(system=system):
-                self.assert_refused(lambda build: run_manifest(
-                    system, model="m", temperature=None, seed=None, pricing=None, questions=Path("missing.jsonl"),
-                    db=Path("missing.sqlite3"), bm25_dir=Path("missing-bm25"), chroma_dir=Path("missing-chroma"),
-                    repo_root=Path("missing-repo")), system)
+    def write_manifest(self, system, **kwargs):
+        return run_manifest(system, model="m", temperature=None, seed=None, pricing=None, questions=Path("missing.jsonl"),
+                            db=Path("missing.sqlite3"), bm25_dir=Path("missing-bm25"),
+                            chroma_dir=Path("missing-chroma"), repo_root=Path("missing-repo"), **kwargs)
 
-    def test_open_runner_refuses_both_adaptive_systems_when_called_directly(self):
+    def test_run_manifest_records_both_adaptive_systems_with_their_block(self):
         for system in ADAPTIVE_SYSTEMS:
-            with self.subTest(system=system):
-                self.assert_refused(lambda build: self.open(system, build), system)
-                self.assert_refused(lambda build: self.open(system, build, llm=mock.Mock(),
+            with self.subTest(system=system), mock.patch.dict(os.environ, {VARIABLE: "2"}), \
+                    mock.patch("src.agent.experiment._git_state", return_value={}), \
+                    mock.patch("src.agent.experiment._sha256", return_value="0" * 64), \
+                    mock.patch("src.agent.experiment._file_identity", return_value={}):
+                manifest = self.write_manifest(system, paraphrase_settings=ParaphraseSettings())
+                self.assertEqual((manifest["manifest_version"], manifest["system"], manifest["config"]),
+                                 (4, system, dataclasses.asdict(experiment_config(system))))
+                self.assertEqual(manifest["orchestrator"], load_orchestrator_config(system).model_dump())
+                self.assertEqual(recorded_orchestrator_config(manifest).max_replans, 2)
+
+    def test_run_manifest_refuses_a_foreign_block_before_any_effect(self):
+        fixed, dynamic = load_orchestrator_config("fixed_adaptive_rag"), load_orchestrator_config("dynamic_agentic_rag")
+        for system, given in (("fixed_adaptive_rag", dynamic), ("dynamic_agentic_rag", fixed),
+                              ("fixed_adaptive_rag", fixed.model_dump()), ("agentic_rag", fixed)):
+            with self.subTest(system=system, given=given):
+                self.assert_refused(lambda build: self.write_manifest(system, orchestrator=given), system)
+
+    def test_open_runner_builds_the_adaptive_agent_when_called_directly(self):
+        for system in ADAPTIVE_SYSTEMS:
+            with self.subTest(system=system), mock.patch.dict(os.environ, {VARIABLE: "0"}), \
+                    mock.patch("src.agent.llm.openai_llm") as client:
+                build = mock.Mock()
+                runner = self.open(system, build, semantic=mock.Mock(fingerprint="f"),
+                                   paraphrase_settings=ParaphraseSettings())
+                client.assert_called_once()
+                self.assertEqual(build.call_args.args, (experiment_config(system),))
+                given = build.call_args.kwargs["orchestrator"]
+                self.assertEqual(given, load_orchestrator_config(system))
+                self.assertEqual(given.max_replans, 0)
+                self.assertIs(runner.orchestrator, given)
+                self.assertTrue(callable(build.call_args.kwargs["retrieval_calls"]))
+                self.assertEqual((runner.system, runner.config), (system, experiment_config(system)))
+            with self.subTest(system=system, given="foreign"):  # refused before the client or the agent
+                other = "dynamic_agentic_rag" if system == "fixed_adaptive_rag" else "fixed_adaptive_rag"
+                self.assert_refused(lambda build: self.open(system, build, orchestrator=load_orchestrator_config(other),
                                                             semantic=mock.Mock(fingerprint="f"),
-                                                            paraphrase_settings=ParaphraseSettings()), system)
+                                                            paraphrase_settings=ParaphraseSettings()),
+                                    system, allowed=("_planner_settings",))
 
-    def test_open_runner_refuses_both_adaptive_systems_with_a_supplied_manifest(self):
+    def test_open_runner_binds_both_adaptive_systems_to_a_supplied_manifest(self):
         for system in ADAPTIVE_SYSTEMS:
-            manifest = self.legacy_shaped_manifest(system)
-            for kwargs in ({"manifest": manifest}, {"manifest": manifest, "manifest_id": manifest_id(manifest)},
-                           {"manifest": self.legacy_shaped_manifest("agentic_rag")}):
-                with self.subTest(system=system, kwargs=sorted(kwargs)):
-                    self.assert_refused(lambda build: self.open(system, build, **kwargs), system)
+            manifest = self.adaptive_manifest(system, max_replans=2)
+            for kwargs in ({"manifest": manifest}, {"manifest": manifest, "manifest_id": manifest_id(manifest)}):
+                with self.subTest(system=system, kwargs=sorted(kwargs)), mock.patch.dict(os.environ, {VARIABLE: "0"}), \
+                        mock.patch("src.agent.llm.openai_llm") as client:
+                    build = mock.Mock()
+                    runner = self.open(system, build, semantic=mock.Mock(fingerprint="0" * 64), **kwargs)
+                    client.assert_called_once()
+                    self.assertEqual(build.call_args.kwargs["orchestrator"].model_dump(), manifest["orchestrator"])
+                    self.assertIs(runner.orchestrator, build.call_args.kwargs["orchestrator"])
+                    self.assertEqual(runner.manifest_id, manifest_id(manifest))
+            for bad in (self.legacy_shaped_manifest(system), self.legacy_shaped_manifest("agentic_rag")):
+                with self.subTest(system=system, recorded=bad["system"], block="missing"), \
+                        mock.patch("src.agent.llm.openai_llm") as client:
+                    build = mock.Mock()
+                    with self.assertRaisesRegex(ValueError, "orchestrator"):
+                        self.open(system, build, manifest=bad, semantic=mock.Mock(fingerprint="0" * 64))
+                    client.assert_not_called()
+                    build.assert_not_called()
 
     def test_supported_systems_are_unaffected(self):
         for system in SYSTEMS:
@@ -390,7 +441,7 @@ class AdaptiveExecutionRefusedTest(unittest.TestCase):
         for system in ADAPTIVE_SYSTEMS:
             with self.subTest(system=system), mock.patch("src.agent.llm.openai_llm") as client, \
                     self.assertRaisesRegex(ValueError, "system"):
-                self.open("agentic_rag", mock.Mock(), manifest=self.legacy_shaped_manifest(system),
+                self.open("agentic_rag", mock.Mock(), manifest=self.adaptive_manifest(system),
                           semantic=mock.Mock(fingerprint="0" * 64))
             client.assert_not_called()
 

@@ -61,9 +61,22 @@ class AdvancedGoldenTest(_GoldenCase):
                     self.assertMatchesGolden(run_scenario(system, name), system, name)
 
     def test_manifest_matches_d735b2c_except_code(self):
+        # §11.1 R0: besides the code block, only version 4's delta: manifest_version 3 -> 4 and the added
+        # orchestrator key, null for Advanced and legacy (§10.5). The goldens stay as recorded.
         for system in SYSTEMS:
             with self.subTest(system):
-                self.assertMatchesGolden(golden_manifest(system), system, "manifest")
+                actual = golden_manifest(system)
+                self.assertEqual((actual["manifest_version"], actual["orchestrator"]), (4, None))
+                self.assertEqual(self.golden(system, "manifest")["manifest_version"], 3)
+                self.assertNotIn("orchestrator", self.golden(system, "manifest"))
+                self.assertMatchesGolden(self.v4_delta(actual), system, "manifest")
+
+    @staticmethod
+    def v4_delta(manifest):
+        """``manifest`` without version 4's delta (spec §11.1 R0): version 3 and no orchestrator key."""
+        out = {key: value for key, value in manifest.items() if key != "orchestrator"}
+        out["manifest_version"] = 3
+        return out
 
     def test_locator_skipped_scenario_reaches_the_cap(self):
         golden = self.golden("advanced_rag", "locator_skipped")
@@ -79,8 +92,9 @@ class AdvancedGoldenTest(_GoldenCase):
                    "corpus.mtime_ns": (("corpus", "mtime_ns"), lambda v: v + 1),
                    "bm25.manifest_sha256": (("bm25", "manifest_sha256"), lambda v: "0" * 64)}
         for system in SYSTEMS:
-            actual = golden_manifest(system)
+            actual = self.v4_delta(golden_manifest(system))  # equal to the golden before any change
             golden = self.golden(system, "manifest")
+            self.assertEqual(canonical(actual), canonical(golden))
             for label, (path, change) in changes.items():
                 with self.subTest(system=system, field=label):
                     altered = copy.deepcopy(golden)

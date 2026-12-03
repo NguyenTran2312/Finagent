@@ -289,7 +289,9 @@ def run_record(run: AgentRun, *, question_id, question: str, system: str, config
 # --- manifest -------------------------------------------------------------------------------
 # 3: adds ``paraphrase``, the planner settings the runtime paraphraser uses. A version-2 manifest
 # lacks them, so it cannot vouch for the planner of the run it describes.
-MANIFEST_VERSION = 3
+# 4: adds ``orchestrator``, the OrchestratorConfig an adaptive arm's agent and runner use, null for
+# Advanced and legacy (spec §9.1, §10.5); read back by ``config.settings.recorded_orchestrator_config``.
+MANIFEST_VERSION = 4
 
 
 def _planner_settings(settings):
@@ -299,6 +301,29 @@ def _planner_settings(settings):
     from config.settings import load_paraphrase_settings
 
     return load_paraphrase_settings()
+
+
+def _orchestrator_settings(system: str, given: OrchestratorConfig | None) -> OrchestratorConfig | None:
+    """``given`` itself, or the orchestrator config of ``system`` resolved now (defaults < environment;
+    None for an unorchestrated system, whose environment is not read).
+
+    ``given`` must be ``system``'s own config: an OrchestratorConfig that the strict manifest reader
+    accepts for ``system`` (exact types, bounds, the system's policy); an unorchestrated system takes
+    none. Raises ValueError otherwise.
+    """
+    from config.settings import load_orchestrator_config, recorded_orchestrator_config
+
+    if given is None:
+        return load_orchestrator_config(system)
+    if system not in ADAPTIVE_SYSTEMS:
+        raise ValueError(f"{system} has no orchestrator, got {given!r}")
+    if not isinstance(given, OrchestratorConfig):
+        raise ValueError(f"{system}: orchestrator must be an OrchestratorConfig, not {type(given).__name__}")
+    try:
+        recorded_orchestrator_config({"system": system, "orchestrator": given.model_dump()})
+    except ValueError as error:
+        raise ValueError(f"the given orchestrator is not {system}'s: {error}") from None
+    return given
 
 
 def _sha256(path: Path) -> str:
@@ -348,29 +373,23 @@ def _file_identity(path: Path) -> dict[str, object]:
     return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
-def _refuse_adaptive(system: str) -> None:
-    """Temporary guard of ``run_manifest`` and ``open_runner`` until the orchestrator and manifest-v4
-    provenance are wired (plan Task 14): an adaptive system would otherwise run the legacy agent and
-    be recorded under its own name."""
-    if system in ADAPTIVE_SYSTEMS:
-        raise ValueError(f"{system}: adaptive execution is not yet supported "
-                         "(no orchestrator or manifest-v4 provenance is wired)")
-
-
 def run_manifest(system: str, *, model: str, temperature: float | None, seed: int | None,
                  pricing: Pricing | None, questions: Path, db: Path, bm25_dir: Path,
                  chroma_dir: Path, repo_root: Path, bm25_name: str = "bm25-table",
                  semantic=None, official: bool = False,
-                 paraphrase_settings=None) -> dict[str, object]:
+                 paraphrase_settings=None, orchestrator: OrchestratorConfig | None = None) -> dict[str, object]:
     """Everything a run's records depend on. Large files (corpus, BM25 pickle) are identified by
     size and mtime, not hashed; the question file and the BM25 manifest are hashed.
 
     ``semantic`` is the SemanticLayer the agent uses (None: the process-cached default);
     ``official`` marks a clean-tree benchmark run. ``paraphrase_settings`` is the
     ParaphraseSettings the agent's paraphraser uses (None: resolved now from the environment);
-    pass the manifest to ``open_runner(manifest=...)``, which gives the paraphraser exactly these.
+    ``orchestrator`` the OrchestratorConfig of an adaptive system (None: resolved now from the
+    environment; an unorchestrated system records null). Pass the manifest to
+    ``open_runner(manifest=...)``, which gives the paraphraser and the agent exactly these.
     """
-    _refuse_adaptive(system)
+    config = experiment_config(system)
+    orchestrator = _orchestrator_settings(system, orchestrator)
     import inspect
 
     from config.settings import DENSE_MODEL_NAME, RERANK_MODEL_NAME, RRF_CONSTANT
@@ -387,7 +406,7 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
     return {
         "manifest_version": MANIFEST_VERSION,
         "system": system,
-        "config": dataclasses.asdict(experiment_config(system)),
+        "config": dataclasses.asdict(config),
         "llm": {"provider": "openai", "model": model, "timeout": DEFAULT_TIMEOUT,
                 "max_retries": DEFAULT_MAX_RETRIES, "temperature": temperature, "seed": seed},
         "pricing": None if pricing is None else {"input_per_mtok": str(pricing.input_per_mtok),
@@ -396,6 +415,7 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
         "semantic": {"fingerprint": semantic.fingerprint, "version": SEMANTIC_FINGERPRINT_VERSION,
                      "vocabulary_chars": len(vocabulary_block(semantic))},
         "paraphrase": planner.model_dump(),
+        "orchestrator": None if orchestrator is None else orchestrator.model_dump(),
         "dataset": {"path": str(questions.resolve()), "sha256": _sha256(questions)},
         "corpus": _file_identity(db),
         "bm25": {"name": bm25_name,
@@ -422,9 +442,15 @@ _OMITTED = object()  # an open_runner sampling argument not passed (None is an e
 
 
 def _bind_to_manifest(manifest, *, system: str, config: AgentConfig, model: str, semantic,
-                      settings, given_id: str | None, temperature=_OMITTED, seed=_OMITTED):
-    """``(planner settings, manifest id, temperature, seed)`` for a ``system`` runner bound to
-    ``manifest``.
+                      settings, given_id: str | None, temperature=_OMITTED, seed=_OMITTED,
+                      orchestrator: OrchestratorConfig | None = None):
+    """``(planner settings, manifest id, temperature, seed, orchestrator config)`` for a ``system``
+    runner bound to ``manifest``.
+
+    Its ``orchestrator`` block must meet ``recorded_orchestrator_config`` (checked right after the
+    version, before any equality check); it is the config the runner and its agent use, so a bound
+    runner never reads the environment (``orchestrator``, when given, must be an OrchestratorConfig
+    equal to it as canonical JSON, and is then returned itself).
 
     The manifest must describe this runner: its system, its config (``experiment_config(system)``),
     its model and its semantic fingerprint, compared as canonical JSON. ``temperature`` and ``seed``
@@ -445,7 +471,19 @@ def _bind_to_manifest(manifest, *, system: str, config: AgentConfig, model: str,
     version = manifest.get("manifest_version")
     if type(version) is not int or version != MANIFEST_VERSION:
         raise ValueError(f"manifest version {version!r} cannot bind a runner: version {MANIFEST_VERSION} "
-                         "manifests record the planner settings")
+                         "manifests record the planner settings and the orchestrator")
+    from config.settings import recorded_orchestrator_config
+
+    try:
+        block = recorded_orchestrator_config(manifest)
+    except ValueError as error:
+        raise ValueError(f"the manifest cannot vouch for its orchestrator: {error}") from None
+    if orchestrator is not None:
+        if not isinstance(orchestrator, OrchestratorConfig):
+            raise ValueError(f"the given orchestrator must be an OrchestratorConfig, not {type(orchestrator).__name__}")
+        if block is None or _canonical(orchestrator.model_dump()) != _canonical(block.model_dump()):
+            raise ValueError(f"orchestrator {orchestrator.model_dump()} differs from the manifest's "
+                             f"{None if block is None else block.model_dump()}")
     llm = manifest.get("llm")
     entry = manifest.get("semantic")
     for name, recorded, actual in (
@@ -480,7 +518,8 @@ def _bind_to_manifest(manifest, *, system: str, config: AgentConfig, model: str,
     if given_id is not None and given_id != computed:
         raise ValueError(f"manifest_id {given_id!r} is not the given manifest's id {computed}")
     planner = settings if settings is not None else planner
-    return planner, computed, sampling["temperature"], sampling["seed"]
+    return planner, computed, sampling["temperature"], sampling["seed"], (
+        orchestrator if orchestrator is not None else block)
 
 
 # --- runner ---------------------------------------------------------------------------------
@@ -604,7 +643,8 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
                 pricing: Pricing | None = None, manifest_id: str | None = None,
                 llm: StructuredLlm | None = None, build: Callable | None = None,
                 semantic=None, paraphrase_settings=None,
-                manifest: Mapping[str, object] | None = None) -> ExperimentRunner:
+                manifest: Mapping[str, object] | None = None,
+                orchestrator: OrchestratorConfig | None = None) -> ExperimentRunner:
     """Open the real components for ``system``. ``llm`` replaces the OpenAI client (no token
     usage is then reported); ``build`` replaces ``build_agent`` (tests). ``semantic`` is the one
     SemanticLayer shared with the agent and recorded in every record (None: the default).
@@ -618,21 +658,29 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
     agent is built. A ``manifest_id`` without its ``manifest`` is refused. Standalone (neither
     given, exploratory use): ``paraphrase_settings`` or, if None, the settings resolved now from
     the environment, and an omitted ``temperature`` or ``seed`` is None (provider default). Either
-    way the paraphraser never re-reads the environment later."""
-    _refuse_adaptive(system)
+    way the paraphraser never re-reads the environment later.
+
+    The orchestrator config follows the same rule (plan P2a): bound, the manifest's validated
+    ``orchestrator`` block (a given ``orchestrator`` must equal it); standalone, ``orchestrator`` or,
+    if None, the config resolved now from the environment. For an adaptive system that one object
+    builds its ``AdaptiveAgent`` (with ``retrieval_calls`` reading this runner's retrieval counter,
+    plan P13) and is the runner's ``orchestrator``; Advanced and legacy have none, and their
+    ``build`` gets neither keyword."""
     config = experiment_config(system)
     if semantic is None:
         from src.semantic import default_layer
 
         semantic = default_layer()
     if manifest is not None:
-        paraphrase_settings, manifest_id, temperature, seed = _bind_to_manifest(
+        paraphrase_settings, manifest_id, temperature, seed, orchestrator = _bind_to_manifest(
             manifest, system=system, config=config, model=model, semantic=semantic,
-            settings=paraphrase_settings, given_id=manifest_id, temperature=temperature, seed=seed)
+            settings=paraphrase_settings, given_id=manifest_id, temperature=temperature, seed=seed,
+            orchestrator=orchestrator)
     elif manifest_id is not None:
         raise ValueError("manifest_id binds the runner to a run manifest: pass that manifest too")
     else:
         paraphrase_settings = _planner_settings(paraphrase_settings)
+        orchestrator = _orchestrator_settings(system, orchestrator)
         temperature = None if temperature is _OMITTED else temperature
         seed = None if seed is _OMITTED else seed
     if config.retriever_mode in ("hybrid", "hybrid_rerank") and chroma_dir is None:
@@ -646,11 +694,14 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
     if build is None:
         from src.agent.factory import build_agent as build
     stages, retrieval = StageCounter(llm, usage), RetrievalCounter()
+    adaptive = ({} if system not in ADAPTIVE_SYSTEMS
+                else {"orchestrator": orchestrator, "retrieval_calls": lambda: retrieval.calls})
     agent = build(config, llm=CountingLlm(stages), db=db, bm25_dir=bm25_dir, chroma_dir=chroma_dir,
-                  retriever_wrapper=retrieval, semantic=semantic, paraphrase_settings=paraphrase_settings)
+                  retriever_wrapper=retrieval, semantic=semantic, paraphrase_settings=paraphrase_settings,
+                  **adaptive)
     return ExperimentRunner(system, agent, config=config, model=model, stages=stages,
                             retrieval=retrieval, usage=usage, pricing=pricing, manifest_id=manifest_id,
-                            semantic_fingerprint=semantic.fingerprint)
+                            semantic_fingerprint=semantic.fingerprint, orchestrator=orchestrator)
 
 
 def error_record(*, question_id, question: str, system: str, config: AgentConfig, model: str,

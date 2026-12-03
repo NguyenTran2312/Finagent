@@ -605,7 +605,7 @@ class FingerprintAndTokensTest(unittest.TestCase):
         self.sidecar(run)
         _, _, identity = score.load_run(run, golds)
         self.assertEqual((identity.manifest_version, identity.paraphrase), (3, PLANNER))
-        self.assertEqual(MANIFEST_VERSION, 3)
+        self.assertEqual(MANIFEST_VERSION, 4)
         self.sidecar(run, version=2)
         _, _, identity = score.load_run(run, golds)
         self.assertEqual((identity.manifest_version, identity.paraphrase), (2, None))

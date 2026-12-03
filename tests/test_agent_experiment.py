@@ -21,7 +21,8 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 
-from config.settings import ParaphraseSettings, load_paraphrase_settings, recorded_paraphrase_settings
+from config.settings import (ParaphraseSettings, load_orchestrator_config, load_paraphrase_settings,
+                             recorded_paraphrase_settings)
 from src.agent.agent import ReasoningAgent
 from src.agent.experiment import (
     ADAPTIVE_FIELDS,
@@ -374,15 +375,24 @@ class TelemetryTest(unittest.TestCase):
         self.assertEqual((counter.calls, counter.log[-1]["error"], counter.log[-1]["ranked"]), (2, "RuntimeError", None))
 
 
-def bound(max_subqueries=8, *, system="advanced_rag", model="test-model", semantic=None, **extra):
+_RESOLVED = object()  # bound(): the system's orchestrator block as load_orchestrator_config resolves it
+
+
+def bound(max_subqueries=8, *, system="advanced_rag", model="test-model", semantic=None, orchestrator=_RESOLVED,
+          **extra):
     """The smallest manifest a provenance-bound runner accepts: this version, the runner's system,
-    config, model, sampling (unset, as run_manifest records it) and semantic fingerprint, and the
-    planner settings."""
+    config, model, sampling (unset, as run_manifest records it) and semantic fingerprint, the
+    planner settings and the orchestrator block (null for unorchestrated systems; ``orchestrator``
+    replaces it as given)."""
+    if orchestrator is _RESOLVED:
+        resolved = load_orchestrator_config(system)
+        orchestrator = None if resolved is None else resolved.model_dump()
     return {"manifest_version": MANIFEST_VERSION, "system": system,
             "config": dataclasses.asdict(experiment_config(system)),
             "llm": {"model": model, "temperature": None, "seed": None},
             "semantic": {"fingerprint": (semantic or default_layer()).fingerprint},
-            "paraphrase": ParaphraseSettings(max_subqueries=max_subqueries).model_dump(), **extra}
+            "paraphrase": ParaphraseSettings(max_subqueries=max_subqueries).model_dump(),
+            "orchestrator": orchestrator, **extra}
 
 
 BOUND = bound()  # advanced_rag, "test-model", the default layer, SETTINGS' planner settings
@@ -738,7 +748,7 @@ class ManifestTest(unittest.TestCase):
     def test_manifest_has_semantic_identity(self):
         layer = default_layer()
         manifest = self.manifest(semantic=layer)
-        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertEqual(manifest["manifest_version"], 4)
         self.assertEqual(manifest["semantic"], {"fingerprint": layer.fingerprint,
                                                 "version": SEMANTIC_FINGERPRINT_VERSION,
                                                 "vocabulary_chars": len(vocabulary_block(layer))})

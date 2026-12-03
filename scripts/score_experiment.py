@@ -30,12 +30,16 @@ Runs: each file holds one system's records of one manifest, without duplicate id
 questions equal the gold questions; it must cover every gold id unless ``--allow-partial``.
 Several runs of the same system give the consistency metrics; the first run of each of two
 systems gives the paired comparison (exact McNemar test). A manifest sidecar must be of a
-supported version (1–3); version 3 records the planner settings, which must meet the runner's
+supported version (1–4); versions 3 and 4 record the planner settings, which must meet the runner's
 contract (``config.settings.recorded_paraphrase_settings``: exactly its fields, exact types, within
-bounds), and the run's system, model and config. Every record's ``system``, ``model`` and ``config``
-must equal its manifest's (as canonical JSON, so ``False`` is not 0), required in version 3 and
+bounds), and the run's system, model and config. Version 4 also records the ``orchestrator`` block,
+which must meet ``config.settings.recorded_orchestrator_config`` (null for advanced_rag and
+agentic_rag; the system's own OrchestratorConfig for the adaptive arms). Every record's ``system``,
+``model`` and ``config`` (and, in version 4, ``orchestrator``; a missing field is null) must equal its
+manifest's (as canonical JSON, so ``False`` is not 0), required from version 3 on and
 checked when recorded in versions 1–2. Two or more runs (a controlled
-comparison) must share one manifest version; version-3 runs must have identical planner settings;
+comparison) must share one manifest version; version-3 and version-4 runs must have identical
+planner settings, and adaptive version-4 runs orchestrator blocks equal except their ``policy``;
 runs without planner provenance (versions 1–2, or no sidecar) compare only as exploratory runs,
 never official ones. A single historical run is scored as before. Outputs (with --out-dir):
 ``scores.jsonl`` (one row per question and run) and ``summary.json``; Markdown is printed.
@@ -60,7 +64,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from config.settings import recorded_paraphrase_settings  # noqa: E402  the runner's planner contract
+from config.settings import recorded_orchestrator_config, recorded_paraphrase_settings  # noqa: E402  the runner's contracts
 
 # gold answer_unit -> (kind, dimension, scale): value in the gold unit = base value / scale.
 # Ratios: the system stores 21.34 % (and 21.34 percentage points) as the ratio 0.2134.
@@ -328,9 +332,11 @@ def load_gold(path: Path) -> dict[str, dict]:
 
 NOT_RECORDED = "semantic identity not recorded"
 # Manifest versions written by run_experiment.py. Version 3 is the first that records the planner
-# settings (``paraphrase``); runs of versions 1 and 2 are historical.
-SUPPORTED_MANIFEST_VERSIONS = (1, 2, 3)
+# settings (``paraphrase``); runs of versions 1 and 2 are historical. Version 4 adds the
+# ``orchestrator`` block (spec §10.5).
+SUPPORTED_MANIFEST_VERSIONS = (1, 2, 3, 4)
 PLANNER_MANIFEST_VERSION = 3
+ORCHESTRATOR_MANIFEST_VERSION = 4
 
 
 @dataclass(frozen=True)
@@ -340,7 +346,8 @@ class RunIdentity:
     official: bool
     commit: str | None
     manifest_version: int | None = None  # None: the run has no manifest sidecar
-    paraphrase: dict | None = field(default=None, hash=False)  # planner settings (version 3)
+    paraphrase: dict | None = field(default=None, hash=False)  # planner settings (versions 3 and 4)
+    orchestrator: dict | None = field(default=None, hash=False)  # adaptive arm's block (version 4)
 
 
 def _canonical(value) -> str:
@@ -355,29 +362,33 @@ def _manifest_id(manifest) -> str:
     return hashlib.sha256(_canonical(manifest).encode("utf-8")).hexdigest()
 
 
-def _manifest_identity(manifest: dict) -> dict:
-    """The record fields the manifest vouches for (``system``, ``model``, ``config``), as far as
-    it records them."""
+def _manifest_identity(manifest: dict, version: int) -> dict:
+    """The record fields the manifest vouches for (``system``, ``model``, ``config``, and from
+    version 4 the validated ``orchestrator`` block), as far as it records them."""
     identity = {name: manifest[name] for name in ("system", "config") if name in manifest}
     llm = manifest.get("llm")
     if isinstance(llm, dict) and "model" in llm:
         identity["model"] = llm["model"]
+    if version >= ORCHESTRATOR_MANIFEST_VERSION:
+        identity["orchestrator"] = manifest["orchestrator"]
     return identity
 
 
 def _sidecar(path: Path, records: list[dict], record_manifest_id,
-             fingerprint: str | None) -> tuple[bool, str | None, int | None, dict | None]:
-    """``(official, commit, manifest_version, planner settings)`` from the run's manifest sidecar;
-    ``(False, None, None, None)`` when there is none.
+             fingerprint: str | None) -> tuple[bool, str | None, int | None, dict | None, dict | None]:
+    """``(official, commit, manifest_version, planner settings, orchestrator block)`` from the run's
+    manifest sidecar; ``(False, None, None, None, None)`` when there is none.
 
     The sidecar must be the manifest of these records (same manifest id, same semantic fingerprint),
-    of a supported version; a version-3 manifest must record valid planner settings and the run's
-    system, model and config; and no record may contradict the system, model or config its manifest
-    records. Otherwise the run is refused, never downgraded.
+    of a supported version; a version-3 or version-4 manifest must record valid planner settings and
+    the run's system, model and config; a version-4 manifest must record a valid ``orchestrator``
+    block for its system (checked with the planner settings, before the id, fingerprint and identity
+    checks); and no record may contradict the system, model, config or (version 4) orchestrator block
+    its manifest records. Otherwise the run is refused, never downgraded.
     """
     sidecar = path.with_name(path.name + ".manifest.json")
     if not sidecar.is_file():
-        return False, None, None, None
+        return False, None, None, None, None
     try:
         manifest = json.loads(sidecar.read_text(encoding="utf-8"))
         computed = _manifest_id(manifest)
@@ -398,13 +409,21 @@ def _sidecar(path: Path, records: list[dict], record_manifest_id,
                              f"('paraphrase'): {error}") from None
     else:
         planner = None  # historical versions did not record them
+    orchestrator = None  # versions 1-3 record no orchestrator contract; a key there is ignored
+    if version >= ORCHESTRATOR_MANIFEST_VERSION:
+        try:
+            block = recorded_orchestrator_config(manifest)
+        except ValueError as error:
+            raise SystemExit(f"{sidecar}: a version-{version} manifest must record a valid orchestrator "
+                             f"('orchestrator'): {error}") from None
+        orchestrator = None if block is None else block.model_dump()
     if computed != record_manifest_id:
         raise SystemExit(f"{sidecar}: manifest id {computed} differs from the records' manifest id "
                          f"{record_manifest_id}")
     if recorded != fingerprint:
         raise SystemExit(f"{sidecar}: semantic fingerprint {recorded} differs from the records' "
                          f"fingerprint {fingerprint}")
-    identity = _manifest_identity(manifest)
+    identity = _manifest_identity(manifest, version)
     if version >= PLANNER_MANIFEST_VERSION:
         missing = [name for name in ("system", "model", "config") if name not in identity]
         if missing:
@@ -415,7 +434,7 @@ def _sidecar(path: Path, records: list[dict], record_manifest_id,
             if _canonical(record.get(name)) != _canonical(expected):
                 raise SystemExit(f"{path}: record {record.get('id')!r} {name} {record.get(name)!r} "
                                  f"contradicts its manifest ({sidecar}): {expected!r}")
-    return official, commit if isinstance(commit, str) else None, version, planner
+    return official, commit if isinstance(commit, str) else None, version, planner, orchestrator
 
 
 def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict], RunIdentity]:
@@ -433,8 +452,8 @@ def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict], R
         raise SystemExit(f"{path}: records carry several semantic fingerprints "
                          f"{sorted(map(str, fingerprints))}")
     fingerprint = fingerprints.pop()
-    official, commit, version, planner = _sidecar(path, records, next(iter(manifests)), fingerprint)
-    identity = RunIdentity(path, fingerprint, official, commit, version, planner)
+    official, commit, version, planner, orchestrator = _sidecar(path, records, next(iter(manifests)), fingerprint)
+    identity = RunIdentity(path, fingerprint, official, commit, version, planner, orchestrator)
     by_id: dict[str, dict] = {}
     for record in records:
         key = str(record["id"])
@@ -466,9 +485,11 @@ def check_fingerprints(identities: list[RunIdentity]) -> str | None:
 
 def check_comparability(identities: list[RunIdentity]) -> None:
     """Refuse a controlled comparison (two or more runs: paired or consistency) whose runs cannot
-    be shown to share one planner: they must share one manifest version; version-3 runs must
-    record identical planner settings; and runs without planner provenance (historical versions,
-    or no manifest) may be compared only as exploratory runs, never official ones."""
+    be shown to share one planner: they must share one manifest version; version-3 and version-4
+    runs must record identical planner settings, and adaptive version-4 runs orchestrator blocks
+    equal except their ``policy`` (matched opportunities, spec §9.4, §10.5); and runs without
+    planner provenance (historical versions, or no manifest) may be compared only as exploratory
+    runs, never official ones."""
     if len(identities) < 2:
         return
     versions = {i.manifest_version for i in identities}
@@ -477,13 +498,20 @@ def check_comparability(identities: list[RunIdentity]) -> None:
                            for i in identities)
         raise SystemExit(f"manifest versions differ ({listed}); runs of different manifest versions "
                          "cannot be compared")
-    if versions.pop() == PLANNER_MANIFEST_VERSION:
+    version = versions.pop()  # None: no run has a manifest sidecar
+    if version is not None and version >= PLANNER_MANIFEST_VERSION:
         first = identities[0]
         for other in identities[1:]:
             if _canonical(other.paraphrase) != _canonical(first.paraphrase):
                 raise SystemExit(f"planner settings differ: {first.paraphrase} ({first.path}) vs "
                                  f"{other.paraphrase} ({other.path}); runs of different planners cannot "
                                  "be compared")
+        adaptive = [i for i in identities if i.orchestrator is not None]  # version 4 only
+        for other in adaptive[1:]:
+            if _canonical(_opportunities(other)) != _canonical(_opportunities(adaptive[0])):
+                raise SystemExit(f"orchestrator blocks differ beyond the policy: {adaptive[0].orchestrator} "
+                                 f"({adaptive[0].path}) vs {other.orchestrator} ({other.path}); adaptive runs "
+                                 "of different opportunities cannot be compared")
         return
     official = [i for i in identities if i.official]
     if official:
@@ -492,6 +520,11 @@ def check_comparability(identities: list[RunIdentity]) -> None:
                          f"cannot form a controlled comparison; an official comparison needs manifest "
                          f"version {PLANNER_MANIFEST_VERSION} runs (planner settings recorded). Score "
                          "each historical run on its own")
+
+
+def _opportunities(identity: RunIdentity) -> dict:
+    """An adaptive run's orchestrator block without its ``policy``: what two compared arms share."""
+    return {name: value for name, value in identity.orchestrator.items() if name != "policy"}
 
 
 def run_label(identities: list[RunIdentity]) -> Literal["official", "exploratory"]:

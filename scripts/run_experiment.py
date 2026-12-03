@@ -2,7 +2,8 @@
 
 Manual script (real LLM calls cost money). Run from the repository root:
 
-    python -X utf8 scripts/run_experiment.py --system {advanced_rag,agentic_rag}
+    python -X utf8 scripts/run_experiment.py
+        --system {advanced_rag,agentic_rag,fixed_adaptive_rag,dynamic_agentic_rag}
         --questions QUESTIONS_JSONL --out OUT_JSONL --chroma-dir DIR
         [--db PATH] [--bm25-dir DIR] [--model NAME] [--temperature T] [--seed N]
         [--ids 1,2,3] [--limit N] [--resume]
@@ -21,7 +22,10 @@ The run's manifest (system, config, LLM parameters, planner settings, git commit
 hash, corpus and index identities, retrieval parameters, model ids) is written to
 ``OUT_JSONL.manifest.json`` and every record carries its ``manifest_id``. The planner settings
 (FINAGENT_PARAPHRASE_*) are resolved once at start and given to the agent's paraphraser; a
-manifest of an older version (without them) cannot be resumed. Records are appended, flushed
+manifest of an older version (without them) cannot be resumed. The orchestrator config of the adaptive
+systems (FINAGENT_ORCHESTRATOR_MAX_REPLANS) is resolved once the same way: the manifest records it
+(``orchestrator``, null for advanced_rag and agentic_rag, whose runs never read the variable), and the
+runner and its agent are bound to that record. Records are appended, flushed
 and fsynced one by one. An existing non-empty OUT_JSONL is refused unless ``--resume`` is given; resuming requires
 the same manifest and that every record carries its id, and skips ids already written. A final
 line left incomplete by an interruption is removed (reported on stderr); any other malformed
@@ -53,10 +57,10 @@ for _path in (REPO_ROOT / "src", REPO_ROOT):  # the pickled BM25 imports preproc
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from config.settings import load_paraphrase_settings  # noqa: E402
+from config.settings import load_orchestrator_config, load_paraphrase_settings  # noqa: E402
 from src.agent.experiment import (  # noqa: E402
+    ALL_SYSTEMS,
     MANIFEST_VERSION,
-    SYSTEMS,
     Pricing,
     clean_tree_problems,
     manifest_id,
@@ -390,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr,
                         format="%(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--system", choices=SYSTEMS, required=True)
+    parser.add_argument("--system", choices=ALL_SYSTEMS, required=True)
     parser.add_argument("--questions", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--db", type=Path,
@@ -454,10 +458,15 @@ def main(argv: list[str] | None = None) -> int:
         planner = load_paraphrase_settings()
     except ValueError as error:  # pydantic's ValidationError is a ValueError
         parser.error(f"invalid planner settings (FINAGENT_PARAPHRASE_*): {error}")
+    try:  # resolved once too: the manifest records exactly the config the runner and its agent are given
+        orchestrator = load_orchestrator_config(args.system)
+    except ValueError as error:
+        parser.error(f"invalid orchestrator settings (FINAGENT_ORCHESTRATOR_*): {error}")
     manifest = run_manifest(args.system, model=args.model, temperature=args.temperature, seed=args.seed,
                             pricing=pricing, questions=args.questions, db=args.db,
                             bm25_dir=args.bm25_dir, chroma_dir=args.chroma_dir, repo_root=REPO_ROOT,
-                            semantic=layer, official=args.official, paraphrase_settings=planner)
+                            semantic=layer, official=args.official, paraphrase_settings=planner,
+                            orchestrator=orchestrator)
     run_id = manifest_id(manifest)
     sidecar = manifest_path(args.out)
     usage_file = calls_path(args.out)
@@ -511,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     runner = open_runner(args.system, db=args.db, bm25_dir=args.bm25_dir, chroma_dir=args.chroma_dir,
                          model=args.model, temperature=args.temperature, seed=args.seed,
                          pricing=pricing, manifest=manifest, manifest_id=run_id, semantic=layer,
-                         paraphrase_settings=planner)
+                         paraphrase_settings=planner, orchestrator=orchestrator)
     print(f"{args.system}: {len(questions)} questions ({len(done)} already done) → {args.out} "
           f"[manifest {run_id[:12]}]")
     counts: dict[str, int] = {}
