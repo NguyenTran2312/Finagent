@@ -4,17 +4,21 @@ import dataclasses
 import importlib.util
 import io
 import json
+import random
 import sys
 import shutil
 import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 from decimal import Decimal as D
 from pathlib import Path
 
 from config.settings import ParaphraseSettings
+from config.settings import ORCHESTRATOR_POLICIES, OrchestratorConfig
 from src.agent.experiment import MANIFEST_VERSION, experiment_config, manifest_id, run_record
+from src.agent.experiment import error_record
 from src.agent.types import AgentRun
 from src.calculation import Answer, Dimension, FactSource, Quantity
 from tests.agent_fixtures import planner_cases
@@ -805,6 +809,530 @@ class FingerprintAndTokensTest(unittest.TestCase):
         s = score.summarize([summary_row(), summary_row()])
         self.assertIsNone(s["planner_input_tokens_mean"])
         self.assertEqual(s["stages"], {})
+
+
+# --- version 4: bootstrap, initial retrieval, availability (plan Task 15; spec §10.5, §11.9) ---------
+RETRIEVAL_KEYS = [f"{metric}@{k}" for metric in ("recall", "precision") for k in score.K_VALUES]
+INITIAL_KEYS = [f"initial_{key}" for key in RETRIEVAL_KEYS]
+AVAILABLE_METRICS = ["doc_hit", "doc_recall", "faithful", "citation_correct", "citation_page_precision",
+                     *RETRIEVAL_KEYS, *INITIAL_KEYS]
+DB_METRICS = ["faithful", "citation_correct", "citation_page_precision", "ungrounded_citations", *RETRIEVAL_KEYS]
+
+
+def orchestration(initial):
+    """A P7 snapshot whose initial-gather boundary is ``initial``. The other fields describe later activity
+    (three decisions, two gathers, a replan, a re-ask) that the boundary must never be inferred from."""
+    return {"decisions": [{"fork": "F1", "action": "gather"}] * 3,
+            "plans": [{"version": 1, "status": "accepted", "reason": None, "fingerprint": "x",
+                       "execution_equivalent": None}],
+            "used": {"plan_repairs": 0, "replans": 1, "solves": 2, "gathers": 2}, "reasks": 1,
+            "initial_retrieval_calls": initial}
+
+
+def outcomes(*correct, first=1, answerable=True):
+    """Scored rows for the bootstrap: ids ``first``, ``first + 1``, ... with these correctness values."""
+    return [{"id": i, "answerable": answerable, "correct": c} for i, c in enumerate(correct, first)]
+
+
+def accuracy_rows(*correct):
+    return [summary_row(id=i, correct=c, verdict="correct" if c else "wrong_value") for i, c in enumerate(correct, 1)]
+
+
+class BootstrapTest(unittest.TestCase):
+    def test_bootstrap_is_deterministic_and_centred_on_the_accuracy_difference(self):
+        a = accuracy_rows(True, False, True, False, False, True)  # accuracy 3/6
+        b = accuracy_rows(True, True, True, False, True, False)   # accuracy 4/6; paired differences 0,1,0,0,1,-1
+        first = score.paired_bootstrap(a, b, seed=7, resamples=2000)
+        self.assertEqual(first, score.paired_bootstrap(a, b, seed=7, resamples=2000))
+        self.assertEqual(set(first), {"metric", "difference", "low", "high", "questions", "resamples", "seed", "level"})
+        self.assertEqual((first["metric"], first["questions"], first["resamples"], first["seed"], first["level"]),
+                         ("answer_accuracy", 6, 2000, 7, 0.95))
+        accuracy = {name: score.summarize(rows)["quality"]["answer_accuracy"] for name, rows in (("a", a), ("b", b))}
+        self.assertAlmostEqual(first["difference"], accuracy["b"] - accuracy["a"])
+        self.assertAlmostEqual(first["difference"], 1 / 6)
+        self.assertLess(first["low"], first["difference"])
+        self.assertLess(first["difference"], first["high"])
+
+    def test_bootstrap_interval_follows_the_p16_percentile_rule(self):
+        # P16: R resamples of the n question pairs with replacement from random.Random(seed), the resampled
+        # differences sorted; low = d[floor(0.025 R)], high = d[ceil(0.975 R) - 1]. For R = 40: d[1] and d[38].
+        a = outcomes(True, False, True, False, False, True)
+        b = outcomes(True, True, True, False, True, False)
+        differences = [0, 1, 0, 0, 1, -1]
+        rng = random.Random(39)
+        resampled = sorted(sum(differences[rng.randrange(6)] for _ in range(6)) / 6 for _ in range(40))
+        # Seed 39 leaves no tie next to either index, so a neighbouring index would give another interval.
+        self.assertTrue(resampled[0] < resampled[1] < resampled[2] and resampled[37] < resampled[38] < resampled[39])
+        got = score.paired_bootstrap(a, b, seed=39, resamples=40)
+        self.assertEqual((got["low"], got["high"]), (resampled[1], resampled[38]))
+        single = score.paired_bootstrap(a, b, seed=39, resamples=1)  # floor(0.025) = 0 and ceil(0.975) - 1 = 0
+        self.assertEqual(single["low"], single["high"])
+
+    def test_bootstrap_difference_is_b_minus_a(self):
+        a, b = outcomes(False, False, True, False), outcomes(True, True, True, True)  # differences 1, 1, 0, 1
+        got = score.paired_bootstrap(a, b, seed=0, resamples=500)
+        self.assertEqual(got["difference"], 0.75)
+        self.assertGreaterEqual(got["low"], 0.0)  # no pair favours a, so no resample can
+        reverse = score.paired_bootstrap(b, a, seed=0, resamples=500)
+        self.assertEqual((reverse["difference"], reverse["low"], reverse["high"]),
+                         (-0.75, -got["high"], -got["low"]))
+        always = score.paired_bootstrap(outcomes(False, False), outcomes(True, True), seed=0, resamples=50)
+        self.assertEqual((always["difference"], always["low"], always["high"]), (1.0, 1.0, 1.0))
+
+    def test_bootstrap_without_discordant_pairs_is_zero_width_at_zero(self):
+        a = outcomes(True, False, True, False, True, False)
+        b = list(reversed(outcomes(True, False, True, False, True, False)))  # same per id, another order
+        got = score.paired_bootstrap(a, b, seed=3, resamples=1000)
+        self.assertEqual((got["difference"], got["low"], got["high"], got["questions"]), (0.0, 0.0, 0.0, 6))
+
+    def test_bootstrap_uses_answerable_common_questions_only(self):
+        a = outcomes(True, True, False, False) + [{"id": 5, "answerable": True, "correct": False},  # a only
+                                                  {"id": 9, "answerable": False, "correct": True}]
+        b = list(reversed(outcomes(True, True, True, False))) + [{"id": 6, "answerable": True, "correct": True},  # b only
+                                                                 {"id": 9, "answerable": False, "correct": False}]
+        got = score.paired_bootstrap(a, b, seed=0, resamples=200)
+        self.assertEqual((got["questions"], got["difference"]), (4, 0.25))
+        none = score.paired_bootstrap(a[4:], b[4:], seed=0, resamples=200)  # only the unanswerable id 9 is common
+        self.assertEqual((none["questions"], none["difference"], none["low"], none["high"]), (0, None, None, None))
+        self.assertEqual((none["resamples"], none["seed"]), (200, 0))
+
+    def test_bootstrap_refuses_invalid_parameters_and_ambiguous_pairs(self):
+        rows = outcomes(True, False)
+        for kw in ({"seed": 0, "resamples": 0}, {"seed": 0, "resamples": True}, {"seed": 0, "resamples": 10.0},
+                   {"seed": True, "resamples": 10}, {"seed": "0", "resamples": 10}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                score.paired_bootstrap(rows, rows, **kw)
+        with self.assertRaisesRegex(ValueError, "duplicate id 1"):
+            score.paired_bootstrap(rows + rows[:1], rows, seed=0, resamples=10)
+        with self.assertRaisesRegex(ValueError, "answerable"):
+            score.paired_bootstrap(rows, [dict(rows[0], answerable=False), rows[1]], seed=0, resamples=10)
+
+
+class Version4ScoringTest(unittest.TestCase):
+    DOC = "VJC_2018_separate"
+    write, main = LoadAndMainTest.write, LoadAndMainTest.main
+    source = CorpusMetricsTest.source
+
+    def setUp(self):
+        LoadAndMainTest.setUp(self)
+        self.db = self.tmp / "corpus.sqlite3"
+        conn = sqlite3.connect(self.db)
+        with conn:
+            conn.execute("CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, page_id TEXT, text TEXT)")
+            conn.executemany("INSERT INTO chunks VALUES (?, ?, ?)", [
+                ("c43", f"{self.DOC}:page:43", "<td>Lãi tiền gửi</td><td>208.253.201.298</td>"),
+                ("c44", f"{self.DOC}:page:44", "<td>Lãi tiền gửi</td><td>69.917.578.051</td>"),
+                ("c50", f"{self.DOC}:page:50", "<td>Khác</td><td>1</td>"),
+            ])
+        conn.close()
+        self.corpus = score.Corpus(self.db)
+        self.addCleanup(self.corpus.close)
+
+    def scored(self, g, rec, version=4, corpus=...):
+        return score.score_record(g, rec, self.corpus if corpus is ... else corpus, version=version)
+
+    def run_file(self, name, system, rows, version=4, official=False):
+        """A run of ``system`` and its manifest sidecar (version 4 records the system's own orchestrator block)."""
+        config = dataclasses.asdict(experiment_config(system))
+        block = (OrchestratorConfig(policy=ORCHESTRATOR_POLICIES[system], max_replans=1, max_reasks=1).model_dump()
+                 if system in ORCHESTRATOR_POLICIES else None)
+        manifest = {"manifest_version": version, "system": system, "config": config,
+                    "llm": {"provider": "openai", "model": "test-model"},
+                    "code": {"commit": "c" * 40, "dirty": False, "untracked": False, "official": official},
+                    "semantic": {"fingerprint": "f" * 64, "version": 1, "vocabulary_chars": 1},
+                    "paraphrase": PLANNER}
+        if version == 4:
+            manifest["orchestrator"] = block
+        for row in rows:
+            row.update(system=system, config=config, semantic_fingerprint="f" * 64, manifest_id=manifest_id(manifest))
+            if version == 4 and block is not None:
+                row["orchestrator"] = block
+        path = self.write(name, rows)
+        path.with_name(path.name + ".manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return path
+
+    def adaptive_rows(self, reason_1="evidence_omitted"):
+        rows = [record(1, status="refused", reason=reason_1, retrieval=[["c43"]]),
+                record(2, answer=ratio("0.2134"), retrieval=[["c43"], ["c44"]])]
+        rows[0]["orchestration"], rows[1]["orchestration"] = orchestration(1), orchestration(1)
+        return rows
+
+    def out_dir(self, name="out"):
+        path = self.tmp / name
+        path.mkdir()
+        return path
+
+    # --- initial retrieval (§10.5 A5; plan P7, P13; Revision 5 A2) ------------------------------------
+    def test_advanced_initial_equals_cumulative(self):
+        g = gold(evidence=[[(43, "table")], [(44, "table")]])
+        for system in ("advanced_rag", "agentic_rag"):  # records without an ``orchestration`` key
+            with self.subTest(system):
+                rec = record(answer=money(208253201298), system=system, retrieval=[["c50", "c43"], ["c44", "c50"]])
+                self.assertNotIn("orchestration", rec)
+                row = self.scored(g, rec)
+                self.assertEqual([row[key] for key in INITIAL_KEYS], [row[key] for key in RETRIEVAL_KEYS])
+                self.assertEqual((row["initial_recall@1"], row["initial_recall@3"], row["initial_precision@1"]),
+                                 (0.5, 1.0, 0.5))
+
+    def test_adaptive_initial_uses_the_marked_prefix(self):
+        g = gold(evidence=[[(43, "table")], [(44, "table")]])
+        rec = record(answer=money(208253201298), system="dynamic_agentic_rag", retrieval=[["c50", "c43"], ["c44", "c50"]])
+        rec["orchestration"] = orchestration(1)  # the later gather made the second call
+        row = self.scored(g, rec)
+        self.assertEqual((row["initial_recall@1"], row["initial_recall@3"], row["initial_precision@1"],
+                          row["initial_precision@3"]), (0.0, 0.5, 0.0, 0.5))
+        self.assertEqual((row["recall@1"], row["recall@3"], row["precision@1"], row["precision@3"]),
+                         (0.5, 1.0, 0.5, 0.5))  # cumulative: every call
+        rec["orchestration"] = orchestration(2)
+        row = self.scored(g, rec)
+        self.assertEqual([row[key] for key in INITIAL_KEYS], [row[key] for key in RETRIEVAL_KEYS])
+        rec["orchestration"] = orchestration(0)  # the initial gather made no call
+        row = self.scored(g, rec)
+        self.assertEqual((row["initial_recall@5"], row["initial_precision@5"], row["recall@5"]), (0.0, None, 1.0))
+        # The boundary counts log entries, failed calls included: the prefix is cut before failed calls are dropped.
+        rec["retrieval"] = [{"ranked": None, "error": "TimeoutError"}, {"ranked": ["c43"]}, {"ranked": ["c44"]}]
+        rec["orchestration"] = orchestration(2)
+        row = self.scored(g, rec)
+        self.assertEqual((row["initial_recall@1"], row["recall@1"]), (0.5, 1.0))
+
+    def runner_record(self, system, orchestration_value=..., failed=False):
+        """A record as ExperimentRunner writes it for an adaptive arm: ``run_record`` (or ``error_record``) plus the
+        runner's retrieval log, locator count, tokens and ``orchestration``. The initial gather's call ranks an
+        off-page chunk first; a later gather's call ranks the gold chunk (the Task 15 review reproduction)."""
+        log = [{"ticker": "VJC", "scope": "separate", "report_year": 2018, "leaf_id": "interest_income",
+                "ranked": ranked} for ranked in (["c50", "c43"], ["c43"])]
+        snapshot = orchestration(1) if orchestration_value is ... else orchestration_value
+        config = experiment_config(system)
+        if failed:
+            rec = error_record(question_id=1, question="Câu 1?", system=system, config=config, model="test-model",
+                               error=RuntimeError("boom"), seconds=0.1)
+            rec["telemetry"].update(llm_calls=1, llm_calls_by_stage={}, retrieval_calls=2, tokens=None)
+            rec["retrieval"] = log
+            rec["orchestration"] = snapshot
+        else:
+            source = FactSource("c43", self.DOC, 44, "Lãi tiền gửi", "208.253.201.298", "VND", D(1))
+            run = AgentRun("answered", "", None, Answer("quantity", Quantity(D("208253201298"), Dimension.MONEY),
+                                                        "trieu"), (source,), (), 2, 0.1, orchestration=snapshot)
+            rec = run_record(run, question_id=1, question="Câu 1?", system=system, config=config, model="test-model",
+                             retrieval_calls=2, llm_calls_by_stage={}, tokens=None, retrieval=log)
+        rec["telemetry"].update(locator_calls=0, tokens_by_stage=None)
+        return rec
+
+    def test_adaptive_v4_record_without_orchestration_is_refused(self):  # Task 15 review finding (Important)
+        gold_1 = self.write("gold1.jsonl", [gold(1)])
+        for system in ("fixed_adaptive_rag", "dynamic_agentic_rag"):
+            for db in (True, False):
+                with self.subTest(system=system, db=db):
+                    db_args = ("--db", self.db) if db else ()
+                    kept = self.run_file(f"{system}-{db}-kept.jsonl", system, [self.runner_record(system)])
+                    out_dir = self.out_dir(f"{system}-{db}-kept")
+                    code, _, err = self.main("--gold", gold_1, "--run", kept, "--out-dir", out_dir, *db_args)
+                    self.assertEqual(code, 0, err)
+                    row = json.loads((out_dir / "scores.jsonl").read_text(encoding="utf-8"))
+                    if db:  # the marked prefix: initial differs from cumulative
+                        self.assertEqual((row["initial_recall@1"], row["initial_precision@1"], row["recall@1"],
+                                          row["precision@1"]), (0.0, 0.0, 1.0, 0.5))
+                    stripped = self.runner_record(system)
+                    del stripped["orchestration"]  # the only difference from the kept record
+                    missing = self.run_file(f"{system}-{db}-missing.jsonl", system, [stripped])
+                    out_dir = self.out_dir(f"{system}-{db}-missing")
+                    code, out, _ = self.main("--gold", gold_1, "--run", missing, "--out-dir", out_dir, *db_args)
+                    self.assertIsInstance(code, str)  # refused, never scored with the whole log
+                    for text in (missing.name, "record 1", "orchestration"):
+                        self.assertIn(text, code)
+                    self.assertEqual(out, "")
+                    self.assertFalse((out_dir / "scores.jsonl").exists())
+                    failed = self.run_file(f"{system}-{db}-null.jsonl", system,
+                                           [self.runner_record(system, None, failed=True)])
+                    out_dir = self.out_dir(f"{system}-{db}-null")
+                    code, _, err = self.main("--gold", gold_1, "--run", failed, "--out-dir", out_dir, *db_args)
+                    self.assertEqual(code, 0, err)  # an explicit null stays scoreable: initial metrics unavailable
+                    row = json.loads((out_dir / "scores.jsonl").read_text(encoding="utf-8"))
+                    self.assertEqual([row[key] for key in INITIAL_KEYS], [None] * len(INITIAL_KEYS))
+                    self.assertEqual(row["recall@1"], 1.0 if db else None)
+
+    def test_non_adaptive_v4_record_with_orchestration_is_refused(self):  # Task 15 re-review finding (Important)
+        gold_1 = self.write("gold1.jsonl", [gold(1)])
+        for system in ("advanced_rag", "agentic_rag"):
+            for db in (True, False):
+                db_args = ("--db", self.db) if db else ()
+                with self.subTest(system=system, db=db, field="absent"):  # every call is initial, as before
+                    rec = self.runner_record(system, None)
+                    self.assertNotIn("orchestration", rec)
+                    run = self.run_file(f"{system}-{db}-absent.jsonl", system, [rec])
+                    out_dir = self.out_dir(f"{system}-{db}-absent")
+                    code, _, err = self.main("--gold", gold_1, "--run", run, "--out-dir", out_dir, *db_args)
+                    self.assertEqual(code, 0, err)
+                    row = json.loads((out_dir / "scores.jsonl").read_text(encoding="utf-8"))
+                    self.assertEqual((row["initial_recall@1"], row["initial_precision@1"], row["recall@1"],
+                                      row["precision@1"]), (1.0, 0.5, 1.0, 0.5) if db else (None,) * 4)
+                for field, value in (("mapping", orchestration(1)), ("null", None)):
+                    with self.subTest(system=system, db=db, field=field):
+                        rec = self.runner_record(system, None)
+                        rec["orchestration"] = value  # the only difference from the accepted record
+                        run = self.run_file(f"{system}-{db}-{field}.jsonl", system, [rec])
+                        out_dir = self.out_dir(f"{system}-{db}-{field}")
+                        argv = ("--gold", gold_1, "--run", run, "--out-dir", out_dir, *db_args)
+                        trap = mock.Mock(side_effect=AssertionError("ran before the orchestration check"))
+                        with mock.patch.object(score, "Corpus", trap), mock.patch.object(score, "score_record", trap), \
+                                mock.patch.object(score, "markdown", trap):
+                            code, out, _ = self.main(*argv)
+                        self.assertIsInstance(code, str)  # refused: never scored with an injected boundary
+                        for text in (run.name, "record 1", system, "orchestration"):
+                            self.assertIn(text, code)
+                        trap.assert_not_called()
+                        self.assertEqual(out, "")
+                        self.assertEqual(list(out_dir.iterdir()), [])  # no partial artifacts
+
+    def test_bad_initial_boundary_is_refused(self):  # Review Focus 5
+        g = gold(gid="q-42", evidence=[[(43, "table")]])
+        for bad in (-1, True, False, 1.0, "1", 3, [1]):  # the log has two entries
+            for corpus in (self.corpus, None):
+                with self.subTest(boundary=bad, db=corpus is not None):
+                    rec = record("q-42", answer=money(208253201298), retrieval=[["c43"], ["c44"]])
+                    rec["orchestration"] = orchestration(bad)
+                    with self.assertRaises(SystemExit) as caught:
+                        self.scored(g, rec, corpus=corpus)
+                    self.assertIn("'q-42'", str(caught.exception.code))
+                    self.assertIn("initial_retrieval_calls", str(caught.exception.code))
+        keys_missing = {k: v for k, v in orchestration(1).items() if k != "initial_retrieval_calls"}
+        for bad in ([], "none", 0, False, {}, keys_missing, orchestration(1) | {"extra": 1}):
+            with self.subTest(orchestration=bad):
+                rec = record("q-42", answer=money(208253201298), retrieval=[["c43"]])
+                rec["orchestration"] = bad
+                with self.assertRaises(SystemExit) as caught:
+                    self.scored(g, rec)
+                self.assertIn("'q-42'", str(caught.exception.code))
+                self.assertIn("orchestration", str(caught.exception.code))
+        rows = self.adaptive_rows()
+        rows[1]["orchestration"]["initial_retrieval_calls"] = 5
+        run = self.run_file("dyn.jsonl", "dynamic_agentic_rag", rows)
+        code, out, _ = self.main("--gold", self.gold, "--run", run)  # the run is refused, not sliced
+        self.assertIn("record 2", str(code))
+        self.assertEqual(out, "")
+
+    def test_null_orchestration_makes_initial_metrics_unavailable(self):  # Revision 5 (A2)
+        g = gold(evidence=[[(43, "table")], [(44, "table")]])
+        failed = record(status="error", reason="RuntimeError", system="fixed_adaptive_rag",
+                        retrieval=[["c43"], ["c44"]], sources=[])
+        failed["orchestration"] = None  # failed before the controller initialized its question state
+        row = self.scored(g, failed)
+        self.assertEqual([row[key] for key in INITIAL_KEYS], [None] * len(INITIAL_KEYS))  # never the whole log
+        self.assertEqual(row["recall@1"], 1.0)  # cumulative retrieval stays scored
+        unmarked = record(answer=money(208253201298), retrieval=[["c43"]])
+        unmarked["orchestration"] = orchestration(None)  # initialized, but no initial gather happened
+        self.assertEqual([self.scored(g, unmarked)[key] for key in INITIAL_KEYS], [None] * len(INITIAL_KEYS))
+        marked = record(2, answer=money(208253201298), retrieval=[["c44"], ["c43"]])
+        marked["orchestration"] = orchestration(1)
+        rows = [row, self.scored(g, marked)]
+        summary = score.summarize(rows, version=4)
+        self.assertEqual((summary["quality"]["initial_recall@1"], summary["available_rows"]["initial_recall@1"]),
+                         (0.5, 1))  # the null row leaves the denominator, it is not a zero
+        self.assertEqual((summary["quality"]["recall@1"], summary["available_rows"]["recall@1"]), (1.0, 2))
+        flattened = json.dumps(summary)
+        for word in ("decision", "reask", "replan", "used"):  # no orchestration count is read from a null
+            self.assertNotIn(word, flattened)
+
+    def test_new_systems_and_reason_codes_are_listed(self):
+        fixed = self.run_file("fixed.jsonl", "fixed_adaptive_rag", self.adaptive_rows("evidence_omitted"))
+        dynamic = self.run_file("dyn.jsonl", "dynamic_agentic_rag", self.adaptive_rows("orchestrator_invalid"))
+        out_dir = self.out_dir()
+        code, out, err = self.main("--gold", self.gold, "--run", fixed, "--run", dynamic, "--out-dir", out_dir)
+        self.assertEqual(code, 0, err)
+        summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["systems"]["fixed_adaptive_rag"]["not_answered_reasons"], {"evidence_omitted": 1})
+        self.assertEqual(summary["systems"]["dynamic_agentic_rag"]["not_answered_reasons"], {"orchestrator_invalid": 1})
+        self.assertIn("## Paired comparison: fixed_adaptive_rag vs dynamic_agentic_rag (exploratory)", out)
+        self.assertEqual((summary["paired"]["n"], summary["paired_bootstrap"]["questions"]), (2, 2))
+
+    def test_without_db_doc_metrics_computed_db_metrics_null(self):
+        g = gold(docs=("A", "B"))
+        for version in (None, 1, 2, 3, 4):
+            with self.subTest(version=version):
+                rec = record(answer=money(208253201298), docs=("A", "C"), retrieval=[["c43"]])
+                rec["orchestration"] = orchestration(1)
+                row = self.scored(g, rec, version=version, corpus=None)
+                self.assertEqual((row["doc_hit"], row["doc_recall"]), (True, 0.5))
+                db_metrics = DB_METRICS + (INITIAL_KEYS if version == 4 else [])
+                self.assertEqual([row[key] for key in db_metrics], [None] * len(db_metrics))
+                self.assertEqual(any(key in row for key in INITIAL_KEYS), version == 4)
+
+    # --- availability (§10.5 matrix, last column) -----------------------------------------------------
+    def test_v4_empty_gold_documents(self):
+        g = gold()
+        g["gold_documents"] = []
+        rec = record(answer=money(208253201298), sources=[self.source("c43", "208.253.201.298")])
+        row = self.scored(g, rec)
+        self.assertEqual((row["doc_hit"], row["doc_recall"], row["citation_correct"]), (None, None, None))
+        self.assertEqual((row["faithful"], row["citation_page_precision"]), (True, 1.0))
+        historical = self.scored(g, rec, version=3)  # the historical column: an empty label scores as wrong
+        self.assertEqual((historical["doc_hit"], historical["doc_recall"], historical["citation_correct"],
+                          historical["citation_page_precision"]), (False, None, False, 1.0))
+
+    def test_v4_gold_pages_without_groups(self):
+        g = gold(evidence=[[(43, "table")], [(44, "table")]])
+        g["required_evidence_groups"] = []
+        rec = record(answer=money(208253201298), retrieval=[["c50", "c43"]],
+                     sources=[self.source("c43", "208.253.201.298"), self.source("c50", "1")])
+        row = self.scored(g, rec)
+        self.assertEqual([row[f"recall@{k}"] for k in score.K_VALUES], [None] * len(score.K_VALUES))
+        self.assertEqual((row["citation_page_precision"], row["precision@1"], row["precision@3"],
+                          row["initial_precision@3"], row["initial_recall@3"]), (0.5, 0.0, 0.5, 0.5, None))
+        historical = self.scored(g, rec, version=3)  # precision@K null without a group (the shared early return)
+        self.assertEqual((historical["citation_page_precision"], historical["recall@3"], historical["precision@3"]),
+                         (0.5, None, None))
+
+    def test_v4_group_resolving_to_no_page(self):
+        g = gold(evidence=[[(43, "table")], [(44, "table")]])
+        g["gold_evidence"][1]["page_ids"] = []  # the second group resolves to no page; page 43 stays labelled
+        rec = record(answer=money(208253201298), retrieval=[["c43", "c44"]],
+                     sources=[self.source("c43", "208.253.201.298")])
+        row = self.scored(g, rec)
+        self.assertEqual([row[f"recall@{k}"] for k in score.K_VALUES], [None] * len(score.K_VALUES))
+        self.assertEqual((row["citation_page_precision"], row["precision@1"], row["precision@3"]), (1.0, 1.0, 0.5))
+        historical = self.scored(g, rec, version=3)  # the unresolvable group counts as a miss
+        self.assertEqual((historical["recall@3"], historical["precision@3"]), (0.5, 0.5))
+
+    def test_v4_no_gold_page(self):
+        g = gold()
+        g["gold_evidence"][0]["page_ids"] = []
+        rec = record(answer=money(208253201298), retrieval=[["c43"]], sources=[self.source("c43", "208.253.201.298")])
+        row = self.scored(g, rec)
+        self.assertEqual((row["citation_page_precision"], row["precision@1"], row["recall@1"],
+                          row["initial_precision@1"]), (None, None, None, None))
+        self.assertEqual(row["faithful"], True)
+        historical = self.scored(g, rec, version=3)
+        self.assertEqual((historical["citation_page_precision"], historical["precision@1"], historical["recall@1"]),
+                         (0.0, 0.0, 0.0))
+
+    def test_unavailable_values_leave_denominators_and_are_counted(self):
+        def row(**values):
+            return summary_row(**{key: None for key in INITIAL_KEYS}) | values
+
+        rows = [row(id=1, doc_hit=True, doc_recall=1.0, faithful=True, citation_correct=True,
+                    citation_page_precision=1.0, **{"recall@5": 1.0, "precision@5": 0.5, "initial_recall@5": 0.5,
+                                                    "initial_precision@5": 0.25}),
+                row(id=2, doc_hit=None, doc_recall=None, faithful=True, citation_correct=None,
+                    citation_page_precision=0.0, **{"precision@5": 0.0}),
+                row(id=3, answered=False, status="refused", verdict="not_answered", correct=False, relevant=None,
+                    **{"recall@5": 0.0, "initial_recall@5": 0.0})]
+        summary = score.summarize(rows, version=4)
+        quality = summary["quality"]
+        self.assertEqual((quality["citation_doc_hit"], quality["citation_doc_recall"], quality["citation_accuracy"],
+                          quality["citation_page_precision"], quality["faithfulness"]), (1.0, 1.0, 1.0, 0.5, 1.0))
+        self.assertEqual((quality["recall@5"], quality["precision@5"], quality["initial_recall@5"],
+                          quality["initial_precision@5"], quality["recall@1"]), (0.5, 0.25, 0.25, 0.25, None))
+        expected = dict.fromkeys(AVAILABLE_METRICS, 0) | {
+            "doc_hit": 1, "doc_recall": 1, "faithful": 2, "citation_correct": 1, "citation_page_precision": 2,
+            "recall@5": 2, "precision@5": 2, "initial_recall@5": 2, "initial_precision@5": 1}
+        self.assertEqual(summary["available_rows"], expected)
+        self.assertEqual(list(summary["available_rows"]), AVAILABLE_METRICS)
+        historical = score.summarize(rows)
+        self.assertNotIn("available_rows", historical)
+        self.assertFalse([key for key in historical["quality"] if key.startswith("initial_")])
+
+    # --- historical reports and unchanged outputs (P15) -----------------------------------------------
+    def test_historical_runs_score_as_today(self):
+        from tests.golden_harness import SCORER_CASES, load_golden, scorer_case  # imports this module
+
+        for case in SCORER_CASES:
+            with self.subTest(case=case):
+                self.assertEqual(scorer_case(case), load_golden("scorer", case))
+        g = gold(evidence=[[(43, "table")], [(44, "table")]])
+        plain = record(answer=money(208253201298), retrieval=[["c50", "c43"], ["c44", "c50"]])
+        annotated = json.loads(json.dumps(plain))
+        annotated["orchestration"] = orchestration(99)  # would be refused in version 4
+        for version in (None, 1, 2, 3):
+            with self.subTest(version=version):
+                row = self.scored(g, annotated, version=version)
+                self.assertEqual(row, score.score_record(g, plain, self.corpus))
+                self.assertEqual(list(row), list(score.score_record(g, plain, self.corpus)))
+
+    def test_v4_citation_outside_gold_documents_is_wrong(self):
+        rec = record(answer=money(208253201298),
+                     sources=[{"chunk_id": "c43", "doc_id": "OTHER_2018_separate", "raw_text": "208.253.201.298"}])
+        row = self.scored(gold(), rec)
+        self.assertEqual((row["faithful"], row["citation_correct"], row["doc_hit"], row["doc_recall"],
+                          row["citation_page_precision"]), (True, False, False, 0.0, 1.0))
+
+    def test_paired_output_is_unchanged(self):
+        a = [{"id": 1, "correct": True}, {"id": 2, "correct": True}, {"id": 3, "correct": False}]
+        b = [{"id": 1, "correct": True}, {"id": 2, "correct": False}, {"id": 3, "correct": False},
+             {"id": 4, "correct": True}]
+        self.assertEqual(score.paired(a, b), {"n": 3, "both_correct": 1, "only_a_correct": 1, "only_b_correct": 0,
+                                              "neither_correct": 1, "mcnemar_exact_p": 1.0})
+        summaries = {}
+        for version in (3, 4):
+            advanced = self.run_file(f"adv{version}.jsonl", "advanced_rag",
+                                     [record(1, answer=money(208253201298)), record(2, status="refused",
+                                                                                    reason="facts_missing")],
+                                     version=version)
+            other = "agentic_rag" if version == 3 else "dynamic_agentic_rag"
+            rows = [record(1, answer=money(208253201298)), record(2, answer=ratio("0.2134"))]
+            if version == 4:
+                rows[0]["orchestration"], rows[1]["orchestration"] = orchestration(0), orchestration(0)
+            second = self.run_file(f"b{version}.jsonl", other, rows, version=version)
+            out_dir = self.out_dir(f"out{version}")
+            code, out, err = self.main("--gold", self.gold, "--run", advanced, "--run", second, "--out-dir", out_dir)
+            self.assertEqual(code, 0, err)
+            summaries[version] = (json.loads((out_dir / "summary.json").read_text(encoding="utf-8")), out)
+        (v3, out3), (v4, out4) = summaries[3], summaries[4]
+        self.assertEqual(v4["paired"], v3["paired"])
+        self.assertEqual(v4["paired"], {"n": 2, "both_correct": 1, "only_a_correct": 0, "only_b_correct": 1,
+                                        "neither_correct": 0, "mcnemar_exact_p": 1.0})
+        self.assertNotIn("paired_bootstrap", v3)  # P15: versions 1-3 unchanged
+        self.assertNotIn("Paired bootstrap", out3)
+        self.assertEqual(list(v4).index("paired_bootstrap"), list(v4).index("paired") + 1)  # next to paired
+        self.assertEqual((v4["paired_bootstrap"]["difference"], v4["paired_bootstrap"]["questions"]), (0.5, 2))
+        self.assertIn("Paired bootstrap", out4)
+
+    def test_v4_outputs_add_only_the_approved_keys(self):
+        rows = {version: [record(1, answer=money(208253201298)), record(2, answer=ratio("0.2134"))]
+                for version in (3, 4)}
+        dirs = {}
+        for version, run_rows in rows.items():
+            for row in run_rows:
+                row["retrieval"] = [{"ranked": ["c43"]}]
+            run = self.run_file(f"run{version}.jsonl", "advanced_rag", run_rows, version=version)
+            dirs[version] = self.out_dir(f"out{version}")
+            code, _, err = self.main("--gold", self.gold, "--run", run, "--out-dir", dirs[version], "--db", self.db)
+            self.assertEqual(code, 0, err)
+        summary = {v: json.loads((d / "summary.json").read_text(encoding="utf-8")) for v, d in dirs.items()}
+        scores = {v: [json.loads(line) for line in (d / "scores.jsonl").read_text(encoding="utf-8").splitlines()]
+                  for v, d in dirs.items()}
+        self.assertEqual(set(summary[4]) - set(summary[3]), {"paired_bootstrap"})
+        self.assertIsNone(summary[4]["paired_bootstrap"])  # one system: no comparison
+        v3, v4 = summary[3]["systems"]["advanced_rag"], summary[4]["systems"]["advanced_rag"]
+        self.assertEqual(set(v4) - set(v3), {"available_rows"})
+        self.assertEqual(set(v4["quality"]) - set(v3["quality"]), set(INITIAL_KEYS))
+        self.assertEqual({k: v for k, v in v4["quality"].items() if k not in INITIAL_KEYS}, v3["quality"])
+        self.assertEqual(v4["engineering"], v3["engineering"])
+        for row3, row4 in zip(scores[3], scores[4]):
+            self.assertEqual(set(row4) - set(row3), set(INITIAL_KEYS))
+            self.assertEqual({k: v for k, v in row4.items() if k not in INITIAL_KEYS}, row3)
+
+    def test_bootstrap_options_reach_the_summary(self):
+        fixed = self.run_file("fixed.jsonl", "fixed_adaptive_rag", self.adaptive_rows())
+        dynamic = self.run_file("dyn.jsonl", "dynamic_agentic_rag", self.adaptive_rows())
+        out_dir = self.out_dir()
+        code, _, err = self.main("--gold", self.gold, "--run", fixed, "--run", dynamic, "--out-dir", out_dir)
+        self.assertEqual(code, 0, err)
+        defaults = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))["paired_bootstrap"]
+        self.assertEqual((defaults["seed"], defaults["resamples"]), (0, 10000))
+        code, _, err = self.main("--gold", self.gold, "--run", fixed, "--run", dynamic, "--out-dir", out_dir,
+                                 "--bootstrap-seed", "5", "--bootstrap-resamples", "300")
+        self.assertEqual(code, 0, err)
+        given = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))["paired_bootstrap"]
+        scored = [json.loads(line) for line in (out_dir / "scores.jsonl").read_text(encoding="utf-8").splitlines()]
+        by_run = {label: [r for r in scored if r["run"] == label] for label in ("fixed_adaptive_rag", "dynamic_agentic_rag")}
+        self.assertEqual(given, score.paired_bootstrap(by_run["fixed_adaptive_rag"], by_run["dynamic_agentic_rag"],
+                                                       seed=5, resamples=300))
+        for bad in ("0", "-3"):
+            with self.subTest(resamples=bad):
+                code, _, err = self.main("--gold", self.gold, "--run", fixed, "--run", dynamic,
+                                         "--bootstrap-resamples", bad)
+                self.assertEqual(code, 2)
+                self.assertIn("--bootstrap-resamples", err)
 
 
 if __name__ == "__main__":

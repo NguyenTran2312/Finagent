@@ -43,6 +43,17 @@ planner settings, and adaptive version-4 runs orchestrator blocks equal except t
 runs without planner provenance (versions 1–2, or no sidecar) compare only as exploratory runs,
 never official ones. A single historical run is scored as before. Outputs (with --out-dir):
 ``scores.jsonl`` (one row per question and run) and ``summary.json``; Markdown is printed.
+
+Version-4 runs (spec §10.5; versions 1–3 and runs without a manifest are scored, and their outputs
+written, exactly as before). A metric whose own gold annotation is missing is unavailable (null) and
+leaves its denominator, and ``available_rows`` counts the rows each such aggregate used.
+``initial_recall@K`` and ``initial_precision@K`` are the retrieval metrics over the first accepted
+plan's initial gather only: the first ``orchestration.initial_retrieval_calls`` retrieval-log entries
+of an adaptive record, the whole log of a record without ``orchestration``, unavailable when it is
+null; a malformed boundary refuses the run. A comparison of two systems adds ``paired_bootstrap``
+next to ``paired``: the 95% percentile interval of the answer-accuracy difference (second system
+minus first) over the answerable questions both runs scored (``--bootstrap-seed``,
+``--bootstrap-resamples``).
 """
 
 from __future__ import annotations
@@ -51,6 +62,7 @@ import argparse
 import hashlib
 import json
 import math
+import random
 import sqlite3
 import statistics
 import sys
@@ -208,12 +220,17 @@ def grounded(raw_text: str | None, chunk_text: str | None) -> bool:
 
 
 # --- per question ---------------------------------------------------------------------------
-def _citations(gold: dict, record: dict, corpus: Corpus | None, gold_pages: set[str]) -> dict:
+def _citations(gold: dict, record: dict, corpus: Corpus | None, gold_pages: set[str], *,
+               version: int | None = None) -> dict:
+    """Version 4 takes the last column of the spec §10.5 matrix: a metric whose own annotation is missing
+    (empty ``gold_documents`` for doc_hit, doc_recall and citation_correct; no gold evidence page for
+    citation_page_precision) is unavailable (None). Any other version keeps the historical rules."""
+    v4 = version == ORCHESTRATOR_MANIFEST_VERSION
     sources = record.get("sources") or []
     gold_docs = {d["document_id"] for d in gold.get("gold_documents") or ()}
     cited_docs = {s.get("doc_id") for s in sources}
     out = {"cited_documents": sorted(map(str, cited_docs)), "gold_documents": sorted(gold_docs),
-           "doc_hit": bool(cited_docs & gold_docs) if sources else None,
+           "doc_hit": None if v4 and not gold_docs else bool(cited_docs & gold_docs) if sources else None,
            "doc_recall": (len(cited_docs & gold_docs) / len(gold_docs)) if sources and gold_docs else None,
            "faithful": None, "citation_correct": None, "citation_page_precision": None,
            "ungrounded_citations": None}
@@ -226,26 +243,76 @@ def _citations(gold: dict, record: dict, corpus: Corpus | None, gold_pages: set[
         on_gold_page.append(page_id in gold_pages)
     faithful = bool(sources) and all(grounded_flags)
     out.update(faithful=faithful,
-               citation_correct=faithful and all(s.get("doc_id") in gold_docs for s in sources),
-               citation_page_precision=(sum(on_gold_page) / len(sources)) if sources else None,
+               citation_correct=(None if v4 and not gold_docs
+                                 else faithful and all(s.get("doc_id") in gold_docs for s in sources)),
+               citation_page_precision=(None if v4 and not gold_pages
+                                        else (sum(on_gold_page) / len(sources)) if sources else None),
                ungrounded_citations=len(grounded_flags) - sum(grounded_flags))
     return out
 
 
-def _retrieval(record: dict, corpus: Corpus | None, gold_pages: set[str],
-               groups: list[set[str]]) -> dict:
-    out = {f"recall@{k}": None for k in K_VALUES} | {f"precision@{k}": None for k in K_VALUES}
-    if corpus is None or not groups:
+def _retrieval(log, corpus: Corpus | None, gold_pages: set[str], groups: list[set[str]], *,
+               version: int | None = None, prefix: str = "") -> dict:
+    """Recall@K and Precision@K over the ranked lists of the retrieval-log entries ``log`` (None:
+    unavailable). Historically both need an evidence group (a group without a page is a miss); version 4
+    (spec §10.5) computes recall only when every group resolves to a page, and precision whenever gold
+    evidence pages exist, group or not."""
+    out = {f"{prefix}recall@{k}": None for k in K_VALUES} | {f"{prefix}precision@{k}": None for k in K_VALUES}
+    if version == ORCHESTRATOR_MANIFEST_VERSION:
+        with_recall, with_precision = bool(groups) and all(groups), bool(gold_pages)
+    else:
+        with_recall = with_precision = bool(groups)
+    if corpus is None or log is None or not (with_recall or with_precision):
         return out
-    calls = [c["ranked"] for c in record.get("retrieval") or () if c.get("ranked") is not None]
+    calls = [c["ranked"] for c in log if c.get("ranked") is not None]
     for k in K_VALUES:
         pages = [corpus.chunk(chunk_id)[0] for ranked in calls for chunk_id in ranked[:k]]
-        out[f"recall@{k}"] = sum(bool(group & set(pages)) for group in groups) / len(groups)
-        out[f"precision@{k}"] = (sum(p in gold_pages for p in pages) / len(pages)) if pages else None
+        if with_recall:
+            out[f"{prefix}recall@{k}"] = sum(bool(group & set(pages)) for group in groups) / len(groups)
+        if with_precision:
+            out[f"{prefix}precision@{k}"] = (sum(p in gold_pages for p in pages) / len(pages)) if pages else None
     return out
 
 
-def score_record(gold: dict, record: dict, corpus: Corpus | None = None) -> dict:
+# The keys of an adaptive record's ``orchestration`` mapping (plan P7; src/agent/experiment.py ``_P7_KEYS``).
+P7_KEYS = frozenset({"decisions", "plans", "used", "reasks", "initial_retrieval_calls"})
+
+
+def initial_retrieval(record: dict) -> list | None:
+    """The retrieval-log entries of the first accepted plan's initial gather (spec §10.5 A5; plan P7, P13,
+    Revision 5 A2), or None when they are unknown.
+
+    No ``orchestration`` key (Advanced, legacy): every call is initial, the whole log. ``orchestration``
+    null (an adaptive run that failed before its question state existed) or a null
+    ``initial_retrieval_calls``: unavailable, never the whole log. Otherwise the first
+    ``initial_retrieval_calls`` entries, failed calls included (the counter counts them). A value that is
+    neither null nor a P7 mapping, or a boundary that is not an int (not a bool) within ``0..len(log)``,
+    refuses the run, naming the record; the boundary is never repaired or inferred."""
+    log = list(record.get("retrieval") or ())
+    if "orchestration" not in record:
+        return log
+    orchestration = record["orchestration"]
+    if orchestration is None:
+        return None
+    name = f"{record.get('system')} record {record.get('id')!r}"
+    if not isinstance(orchestration, dict) or set(orchestration) != P7_KEYS:
+        shown = sorted(orchestration) if isinstance(orchestration, dict) else type(orchestration).__name__
+        raise SystemExit(f"{name}: orchestration must be null or the P7 mapping ({', '.join(sorted(P7_KEYS))}), "
+                         f"got {shown}")
+    boundary = orchestration["initial_retrieval_calls"]
+    if boundary is None:
+        return None
+    if type(boundary) is not int or not 0 <= boundary <= len(log):
+        raise SystemExit(f"{name}: orchestration.initial_retrieval_calls {boundary!r} is not an integer "
+                         f"between 0 and its {len(log)} retrieval-log entries")
+    return log[:boundary]
+
+
+def score_record(gold: dict, record: dict, corpus: Corpus | None = None, *, version: int | None = None) -> dict:
+    """One gold question's row. ``version`` is the run's manifest version: 4 applies the version-4 column of
+    the spec §10.5 matrix and adds the initial-retrieval metrics; any other value keeps today's rules."""
+    v4 = version == ORCHESTRATOR_MANIFEST_VERSION
+    initial = initial_retrieval(record) if v4 else None  # validated even without --db or an answerable gold
     is_answerable = answerable(gold)
     is_answered = record.get("status") == "answered"
     got = gold_value = None
@@ -284,8 +351,9 @@ def score_record(gold: dict, record: dict, corpus: Corpus | None = None) -> dict
         "relevant": (got is not None) if is_answerable and is_answered else None,
         "question_types": question_types(gold),
         "review_status": (gold.get("verification") or {}).get("review_status"),
-        **_citations(gold, record, corpus, gold_pages),
-        **_retrieval(record, corpus, gold_pages, groups),
+        **_citations(gold, record, corpus, gold_pages, version=version),
+        **_retrieval(record.get("retrieval") or (), corpus, gold_pages, groups, version=version),
+        **(_retrieval(initial, corpus, gold_pages, groups, version=version, prefix="initial_") if v4 else {}),
         "seconds": telemetry.get("seconds"),
         "llm_calls": telemetry.get("llm_calls"),
         "retrieval_calls": telemetry.get("retrieval_calls"),
@@ -556,7 +624,13 @@ def percentile(values, q: float) -> float | None:
     return values[low] + (values[high] - values[low]) * (position - low)
 
 
-def summarize(rows: list[dict]) -> dict:
+INITIAL_RETRIEVAL_METRICS = tuple(f"initial_{metric}@{k}" for metric in ("recall", "precision") for k in K_VALUES)
+
+
+def summarize(rows: list[dict], *, version: int | None = None) -> dict:
+    """The run's aggregates. Version 4 (spec §10.5, plan P15) adds the initial-retrieval means and
+    ``available_rows``: for each metric whose value can be unavailable, the number of rows that entered its
+    aggregate (an unavailable value leaves the denominator). Other versions are summarized as today."""
     n = len(rows)
     answerable_rows = [r for r in rows if r["answerable"]]
     unanswerable_rows = [r for r in rows if not r["answerable"]]
@@ -626,14 +700,25 @@ def summarize(rows: list[dict]) -> dict:
                        "output_tokens": t["output_tokens"],
                        "input_tokens_per_question": t["input_tokens"] / t["questions"]}
               for schema, t in sorted(totals.items())}
-    return {"n": n, "answerable": len(answerable_rows), "unanswerable": len(unanswerable_rows),
-            "verdicts": {v: verdicts[v] for v in VERDICTS},
-            "not_answered_reasons": dict(Counter(r["reason"] for r in rows if not r["answered"])),
-            "quality": quality, "engineering": engineering,
-            "planner_input_tokens_mean": _mean(planner),
-            "planner_input_tokens_p50": percentile(planner, 50),
-            "planner_input_tokens_p95": percentile(planner, 95),
-            "stages": stages}
+    summary = {"n": n, "answerable": len(answerable_rows), "unanswerable": len(unanswerable_rows),
+               "verdicts": {v: verdicts[v] for v in VERDICTS},
+               "not_answered_reasons": dict(Counter(r["reason"] for r in rows if not r["answered"])),
+               "quality": quality, "engineering": engineering,
+               "planner_input_tokens_mean": _mean(planner),
+               "planner_input_tokens_p50": percentile(planner, 50),
+               "planner_input_tokens_p95": percentile(planner, 95),
+               "stages": stages}
+    if version == ORCHESTRATOR_MANIFEST_VERSION:
+        quality.update({name: _mean(r[name] for r in answerable_rows) for name in INITIAL_RETRIEVAL_METRICS})
+        # Each count is the population of its aggregate above: citation metrics over answered rows,
+        # retrieval metrics over answerable rows.
+        retrieval = [f"{metric}@{k}" for metric in ("recall", "precision") for k in K_VALUES]
+        summary["available_rows"] = (
+            {name: sum(r[name] is not None for r in answered)
+             for name in ("doc_hit", "doc_recall", "faithful", "citation_correct", "citation_page_precision")}
+            | {name: sum(r[name] is not None for r in answerable_rows)
+               for name in (*retrieval, *INITIAL_RETRIEVAL_METRICS)})
+    return summary
 
 
 def by_question_type(rows: list[dict]) -> dict[str, dict]:
@@ -697,6 +782,49 @@ def paired(rows_a: list[dict], rows_b: list[dict]) -> dict:
             "mcnemar_exact_p": mcnemar_exact(only_a, only_b)}
 
 
+BOOTSTRAP_LEVEL = 0.95
+
+
+def _rows_by_id(rows: list[dict], run: str) -> dict:
+    out: dict = {}
+    for row in rows:
+        if row["id"] in out:
+            raise ValueError(f"paired_bootstrap: duplicate id {row['id']!r} in run {run}")
+        out[row["id"]] = row
+    return out
+
+
+def paired_bootstrap(rows_a: list[dict], rows_b: list[dict], *, seed: int, resamples: int) -> dict:
+    """Paired bootstrap 95% percentile interval of the ``answer_accuracy`` difference b − a (spec §10.5 A4,
+    plan P16), over the answerable questions both runs scored, matched by id.
+
+    The point estimate is the mean of the per-question differences ``correct_b − correct_a``, which equals
+    the accuracy difference over those questions. ``random.Random(seed)`` draws ``resamples`` resamples
+    of the questions with replacement, each question's pair kept together; with the resampled differences
+    ``d`` sorted, ``low = d[floor(0.025·R)]`` and ``high = d[ceil(0.975·R) − 1]`` (exact integer
+    arithmetic). Without a common answerable question the difference and interval are None."""
+    if type(seed) is not int:
+        raise ValueError(f"paired_bootstrap: seed must be an integer, got {seed!r}")
+    if type(resamples) is not int or resamples < 1:
+        raise ValueError(f"paired_bootstrap: resamples must be a positive integer, got {resamples!r}")
+    a, b = _rows_by_id(rows_a, "a"), _rows_by_id(rows_b, "b")
+    common = sorted(set(a) & set(b), key=str)
+    for key in common:
+        if a[key]["answerable"] != b[key]["answerable"]:
+            raise ValueError(f"paired_bootstrap: id {key!r} is answerable in one run only")
+    differences = [int(b[key]["correct"]) - int(a[key]["correct"]) for key in common if a[key]["answerable"]]
+    n = len(differences)
+    out = {"metric": "answer_accuracy", "difference": None, "low": None, "high": None, "questions": n,
+           "resamples": resamples, "seed": seed, "level": BOOTSTRAP_LEVEL}
+    if not n:
+        return out
+    rng = random.Random(seed)
+    sums = sorted(sum(differences[rng.randrange(n)] for _ in range(n)) for _ in range(resamples))
+    low, high = (25 * resamples) // 1000, -((-975 * resamples) // 1000) - 1  # floor(0.025 R), ceil(0.975 R) - 1
+    out.update(difference=sum(differences) / n, low=sums[low] / n, high=sums[high] / n)
+    return out
+
+
 def paired_by_type(rows_a: list[dict], rows_b: list[dict]) -> dict[str, dict]:
     return {name: paired([r for r in rows_a if name in r["question_types"]],
                          [r for r in rows_b if name in r["question_types"]])
@@ -721,7 +849,11 @@ def _table(names: list[str], rows: list[tuple[str, list[str]]]) -> list[str]:
 def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dict | None,
              comparison_types: dict | None, consistencies: dict[str, dict | None],
              identities: dict[str, RunIdentity] | None = None, note: str | None = None,
-             consistency_labels: dict[str, str] | None = None, paired_label: str = "exploratory") -> str:
+             consistency_labels: dict[str, str] | None = None, paired_label: str = "exploratory",
+             version: int | None = None, bootstrap: dict | None = None) -> str:
+    """The Markdown report. Version 4 adds the initial-retrieval rows, the available-row counts and the
+    paired bootstrap line (plan P15); other versions print as today."""
+    v4 = version == ORCHESTRATOR_MANIFEST_VERSION
     names = list(summaries)
     q = {n: summaries[n]["quality"] for n in names}
     e = {n: summaries[n]["engineering"] for n in names}
@@ -741,6 +873,9 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
                     ("Gold documents cited (recall)", cells(q, "citation_doc_recall"))]
     quality_rows += [(f"Recall@{k}", cells(q, f"recall@{k}")) for k in K_VALUES]
     quality_rows += [(f"Precision@{k}", cells(q, f"precision@{k}")) for k in K_VALUES]
+    if v4:  # the first accepted plan's initial gather only (spec §10.5 A5)
+        quality_rows += [(f"Initial recall@{k}", cells(q, f"initial_recall@{k}")) for k in K_VALUES]
+        quality_rows += [(f"Initial precision@{k}", cells(q, f"initial_precision@{k}")) for k in K_VALUES]
     quality_rows += [("Answer relevance (proxy)", cells(q, "answer_relevance")),
                      ("Hallucination rate", cells(q, "hallucination_rate")),
                      ("Abstention accuracy", cells(q, "abstention_accuracy")),
@@ -779,6 +914,10 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
             lines.append(f"- Note: {note}")
         lines.append("")
     lines += ["## Answer quality", *_table(names, quality_rows), "", "## Engineering", *_table(names, engineering_rows)]
+    if v4:
+        lines += ["", "## Available rows (values that entered each aggregate)"]
+        lines += _table(names, [(metric, [str(summaries[n]["available_rows"][metric]) for n in names])
+                                for metric in summaries[names[0]]["available_rows"]])
     schemas = sorted({s for n in names for s in summaries[n]["stages"]})
     if schemas:
         lines += ["", "## Tokens by stage (calls / input / output / input per question)"]
@@ -807,6 +946,12 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
                   f"Overall over {comparison['n']} questions: both correct {comparison['both_correct']}, "
                   f"only {a} {comparison['only_a_correct']}, only {b} {comparison['only_b_correct']}, "
                   f"neither {comparison['neither_correct']}; exact McNemar p = {comparison['mcnemar_exact_p']:.4g}."]
+        if bootstrap is not None:
+            interval = ("no answerable question in common" if bootstrap["difference"] is None else
+                        f"{100 * bootstrap['difference']:+.1f} points, "
+                        f"{bootstrap['level']:.0%} interval [{100 * bootstrap['low']:+.1f}, {100 * bootstrap['high']:+.1f}]")
+            lines.append(f"Paired bootstrap, answer accuracy {b} − {a} over {bootstrap['questions']} answerable "
+                         f"questions: {interval} ({bootstrap['resamples']} resamples, seed {bootstrap['seed']}).")
         for name, p in (comparison_types or {}).items():
             if p["n"]:
                 lines.append(f"- {name} (n={p['n']}): only {a} {p['only_a_correct']}, only {b} "
@@ -826,7 +971,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--allow-partial", action="store_true",
                         help="score runs that miss some gold ids (over the ids they contain)")
+    parser.add_argument("--bootstrap-seed", type=int, default=0,
+                        help="seed of the paired bootstrap (version-4 comparisons; frozen with the analysis plan)")
+    parser.add_argument("--bootstrap-resamples", type=int, default=10000,
+                        help="resample count of the paired bootstrap (version-4 comparisons)")
     args = parser.parse_args(argv)
+    if args.bootstrap_resamples < 1:
+        parser.error(f"--bootstrap-resamples must be at least 1, got {args.bootstrap_resamples}")
     for path in (args.gold, *args.run):
         if not path.is_file():
             parser.error(f"file not found: {path}")
@@ -852,6 +1003,21 @@ def main(argv: list[str] | None = None) -> int:
         if missing and not args.allow_partial:
             parser.error(f"{path} misses {missing} of {len(gold)} gold ids; pass --allow-partial to score it")
 
+    # The runs' one manifest version (check_comparability refused mixed versions); None without a sidecar.
+    version = runs[0][2].manifest_version
+    v4 = version == ORCHESTRATOR_MANIFEST_VERSION
+    if v4:  # P7, Revision 5 A2: an adaptive run's record carries ``orchestration`` (null only before initialization)
+        for system, records, identity in runs:
+            for record in records.values():
+                if identity.orchestrator is None:  # Advanced and legacy: no key, every call is initial (§10.5 A5)
+                    if "orchestration" in record:
+                        raise SystemExit(f"{identity.path}: record {record.get('id')!r} of the {system} run has an "
+                                         "'orchestration' field (plan P7: only adaptive runs record one, and every "
+                                         "call of a non-adaptive run is initial); its initial retrieval cannot be scored")
+                elif "orchestration" not in record:
+                    raise SystemExit(f"{identity.path}: record {record.get('id')!r} of the adaptive {system} run has no "
+                                     "'orchestration' field (plan P7: the mapping, or null when the run failed before "
+                                     "its question state existed); its initial retrieval cannot be scored")
     corpus = Corpus(args.db) if args.db is not None else None
     try:
         labels, rows, identities = [], {}, {}
@@ -861,24 +1027,27 @@ def main(argv: list[str] | None = None) -> int:
             label = system if seen[system] == 1 else f"{system}#{seen[system]}"
             labels.append(label)
             identities[label] = identity
-            rows[label] = [score_record(gold[key], record, corpus) for key, record in records.items()]
+            rows[label] = [score_record(gold[key], record, corpus, version=version) for key, record in records.items()]
     finally:
         if corpus is not None:
             corpus.close()
-    summaries = {label: summarize(rows[label]) for label in labels}
+    summaries = {label: summarize(rows[label], version=version) for label in labels}
     types = {label: by_question_type(rows[label]) for label in labels}
     consistencies = {system: consistency([rows[l] for l in labels if l.split("#")[0] == system])
                      for system in systems}
-    comparison = comparison_types = None
+    comparison = comparison_types = bootstrap = None
     if len(systems) == 2:
         comparison = paired(rows[systems[0]], rows[systems[1]])
         comparison_types = paired_by_type(rows[systems[0]], rows[systems[1]])
+        if v4:  # next to ``paired``, which stays unchanged (spec §10.5 A4, plan P15)
+            bootstrap = paired_bootstrap(rows[systems[0]], rows[systems[1]], seed=args.bootstrap_seed,
+                                         resamples=args.bootstrap_resamples)
     report_labels = list(labels)
     consistency_labels = {system: run_label([identities[l] for l in labels if l.split("#")[0] == system])
                           for system in systems}
     paired_label = run_label([identities[next(l for l in labels if l.split("#")[0] == s)] for s in systems])
     print(markdown(summaries, types, comparison, comparison_types, consistencies, identities, note,
-                   consistency_labels, paired_label))
+                   consistency_labels, paired_label, version=version, bootstrap=bootstrap))
     if corpus is None:
         print("\n(No --db: faithfulness, citation, hallucination and retrieval metrics were not computed.)")
     if args.out_dir is not None:
@@ -891,7 +1060,9 @@ def main(argv: list[str] | None = None) -> int:
                    "db": None if args.db is None else str(args.db.resolve()),
                    "systems": summaries, "by_question_type": types,
                    "by_gold_review_status": {label: by_review_status(rows[label]) for label in labels},
-                   "consistency": consistencies, "paired": comparison, "paired_by_question_type": comparison_types,
+                   "consistency": consistencies, "paired": comparison,
+                   **({"paired_bootstrap": bootstrap} if v4 else {}),
+                   "paired_by_question_type": comparison_types,
                    "identity": {label: {"official": i.official, "commit": i.commit, "fingerprint": i.fingerprint,
                                         "manifest_version": i.manifest_version, "paraphrase": i.paraphrase}
                                 for label, i in identities.items()},

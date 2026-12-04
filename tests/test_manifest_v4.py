@@ -603,7 +603,8 @@ class ScorerV4Test(_TempDir):
                  planner=PLANNER, drop=(), manifest_system=..., bind=True, **values):
         """A two-record run of ``system`` and its manifest sidecar. ``orchestrator``: the manifest's block (default:
         the system's own, ``values`` applied); ``record_orchestrator``: the records' field (default: the block for
-        adaptive systems, absent otherwise); ``drop``: manifest keys left out."""
+        adaptive systems, absent otherwise); ``drop``: manifest keys left out. Records of adaptive systems also carry
+        the P7 ``orchestration`` mapping the runner writes (no retrieval call, so an initial boundary of 0)."""
         config = dataclasses.asdict(experiment_config(system))
         if orchestrator is ...:
             orchestrator = block(system, **values).model_dump() if system in ADAPTIVE_SYSTEMS else None
@@ -614,6 +615,12 @@ class ScorerV4Test(_TempDir):
         for row in rows:
             if record_orchestrator is not ...:
                 row["orchestrator"] = record_orchestrator
+            if system in ADAPTIVE_SYSTEMS:
+                row["orchestration"] = {"decisions": [], "plans": [{"version": 0, "status": "active", "reason": None,
+                                                                    "fingerprint": "0" * 64,
+                                                                    "execution_equivalent": None}],
+                                        "used": {"plan_repairs": 0, "replans": 0, "solves": 1, "gathers": 0},
+                                        "reasks": 0, "initial_retrieval_calls": 0}
         manifest = {"manifest_version": version, "system": system if manifest_system is ... else manifest_system,
                     "config": config, "llm": {"provider": "openai", "model": "test-model"},
                     "code": {"commit": "c" * 40, "dirty": False, "untracked": False, "official": official},
