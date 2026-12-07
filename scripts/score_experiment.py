@@ -54,6 +54,20 @@ null; a malformed boundary refuses the run. A comparison of two systems adds ``p
 next to ``paired``: the 95% percentile interval of the answer-accuracy difference (second system
 minus first) over the answerable questions both runs scored (``--bootstrap-seed``,
 ``--bootstrap-resamples``).
+
+Scoring semantics 2 (spec §10.5 R8-A2). A gold file in which any row carries ``schema_version``
+``vifinqa_gold_evidence_v2`` is scored by semantics 2, and every row must carry it; any other gold file
+is scored by semantics 1, exactly as above. There is no flag. Semantics 2 validates the v2 row contract
+in full when the gold is loaded (``evaluation`` ``scored`` or ``unsupported``; ``answer_type``
+``quantity``, ``count`` or ``year``; the units ``VND per share`` and ``days``; exact comparison rules),
+before any run is read. The gold category decides the verdict: an ``unsupported`` row is
+``not_evaluable`` (``correct`` null), and a ``year`` row is correct only for the exact year. Quality
+metrics use the populations of R8-A2 (the answerable and evaluable questions; numeric ones for the
+numerical accuracy) and report their denominators; ``paired``, ``paired_by_question_type``,
+``paired_bootstrap`` and ``consistency`` use the frozen answerable-and-evaluable ids of the gold, which
+every run must contain; ``paired_abstention`` counts over the unanswerable ids. Runs must be manifest
+version 4 and complete (``--allow-partial`` is refused). ``scoring_scope`` is ``full`` when every run's
+ids equal the gold ids, otherwise ``subset``, whose paired and consistency results are exploratory.
 """
 
 from __future__ import annotations
@@ -92,6 +106,23 @@ GOLD_UNITS: dict[str, tuple[str, str | None, Decimal]] = {
     "count": ("count", None, Decimal(1)),
 }
 VERDICTS = ("correct", "wrong_value", "unit_mismatch", "not_answered", "abstained", "answered_unanswerable")
+# Scoring semantics 2 (spec §10.5 R8-A2), selected by the gold tag; nothing below applies to semantics 1.
+GOLD_SCHEMA_V2 = "vifinqa_gold_evidence_v2"
+GOLD_UNITS_V2: dict[str, tuple[str, str | None, Decimal]] = {  # exact spellings, no aliases
+    "VND per share": ("quantity", "money_per_share", Decimal(1)),
+    "days": ("quantity", "days", Decimal(1)),
+}
+VERDICTS_V2 = (*VERDICTS, "not_evaluable")
+UNSUPPORTED_REASONS = ("ticker", "boolean", "compound")
+ANSWER_TYPES = ("quantity", "count", "year")
+ANSWER_FIELDS = ("answer_type", "gold_answer_numeric", "answer_unit", "comparison", "gold_answer")
+COMPARISON_KEYS = {  # the modes ``matches`` applies, each with exactly its keys
+    "exact_decimal": frozenset({"mode", "rounding"}),
+    "absolute_tolerance": frozenset({"mode", "tolerance", "rounding"}),
+    "math_isclose": frozenset({"mode", "relative_tolerance", "absolute_tolerance", "rounding"}),
+}
+YEAR_RANGE = (1900, 2100)
+CONFIRMATORY_POPULATION = "answerable_evaluable"
 QUESTION_TYPES = ("single_hop", "multi_hop", "numerical_reasoning", "table_reasoning", "cross_document",
                   "unanswerable")
 K_VALUES = (1, 3, 5, 10)
@@ -103,6 +134,18 @@ def gold_unit(text: str) -> tuple[str, str | None, Decimal]:
     if key not in GOLD_UNITS:
         raise ValueError(f"unknown gold answer_unit {text!r}")
     return GOLD_UNITS[key]
+
+
+def gold_unit_v2(text: str) -> tuple[str, str | None, Decimal]:
+    """Semantics 2: a v2 unit by its exact spelling, otherwise a v1 unit as ``gold_unit`` reads it."""
+    if text in GOLD_UNITS_V2:
+        return GOLD_UNITS_V2[text]
+    return gold_unit(text)
+
+
+def gold_semantics(gold: dict[str, dict]) -> Literal[1, 2]:
+    """2 when the loaded gold carries the v2 tag (``load_gold`` refused a mixed file), else 1."""
+    return 2 if any(row.get("schema_version") == GOLD_SCHEMA_V2 for row in gold.values()) else 1
 
 
 def answerable(gold: dict) -> bool:
@@ -176,11 +219,12 @@ def matches(got: Decimal, gold: Decimal, rule: dict) -> bool:
     raise ValueError(f"unsupported comparison mode {mode!r}")
 
 
-def answer_in_gold_unit(answer: dict | None, unit: str) -> Decimal | None:
-    """The record's answer expressed in the gold unit; None when its kind/dimension cannot be."""
+def answer_in_gold_unit(answer: dict | None, unit: str, *, semantics: int = 1) -> Decimal | None:
+    """The record's answer expressed in the gold unit; None when its kind/dimension cannot be.
+    Semantics 2 also knows the v2 units."""
     if answer is None:
         return None
-    kind, dimension, scale = gold_unit(unit)
+    kind, dimension, scale = gold_unit_v2(unit) if semantics == 2 else gold_unit(unit)
     if kind == "count":
         if answer.get("kind") != "count" or isinstance(answer.get("value"), bool):
             return None
@@ -191,6 +235,113 @@ def answer_in_gold_unit(answer: dict | None, unit: str) -> Decimal | None:
     if value.get("dimension") != dimension:
         return None
     return _decimal(value.get("value"), "answer value") / scale
+
+
+def year_answer(answer) -> int | None:
+    """Semantics 2: the record's year (a ``year`` answer whose value is an int, not a bool), else None."""
+    if isinstance(answer, dict) and answer.get("kind") == "year" and type(answer.get("value")) is int:
+        return answer["value"]
+    return None
+
+
+# --- gold contract v2 (spec §10.5 R8-A2) ----------------------------------------------------
+def _finite_number(value: object, what: str) -> Decimal:
+    """A JSON string or number (not a bool) that parses as a finite decimal."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"{what} must be a JSON string or number, got {value!r}")
+    return _decimal(value, what)
+
+
+def _check_comparison(rule: object) -> None:
+    """Exactly the keys of one mode of ``matches``, ``rounding`` none, finite tolerances >= 0."""
+    if not isinstance(rule, dict):
+        raise ValueError(f"'comparison' must be an object, got {rule!r}")
+    mode = rule.get("mode")
+    keys = COMPARISON_KEYS.get(mode) if isinstance(mode, str) else None
+    if keys is None:
+        raise ValueError(f"'comparison' mode {mode!r} is not one of {', '.join(COMPARISON_KEYS)}")
+    if set(rule) != keys:
+        raise ValueError(f"'comparison' mode {mode!r} takes exactly the keys {sorted(keys)}, got {sorted(rule)}")
+    if rule["rounding"] != "none":
+        raise ValueError(f"'comparison' rounding must be 'none', got {rule['rounding']!r}")
+    for name in sorted(keys - {"mode", "rounding"}):
+        if _finite_number(rule[name], f"'comparison' {name}") < 0:
+            raise ValueError(f"'comparison' {name} must be >= 0, got {rule[name]!r}")
+
+
+def _check_gold_row_v2(row: dict) -> None:
+    """The v2 row contract; ValueError naming the rule. Depends on the row only, never on a record."""
+    if "question" not in row:
+        raise ValueError("has no 'question'")
+    if type(row.get("answerable")) is not bool:
+        raise ValueError(f"'answerable' must be true or false, got {row.get('answerable', 'nothing')!r}")
+    evaluation = row.get("evaluation")
+    if evaluation not in ("scored", "unsupported"):
+        raise ValueError(f"'evaluation' must be 'scored' or 'unsupported', got {evaluation!r}")
+    present = [name for name in ANSWER_FIELDS if name in row]
+    if evaluation == "unsupported":
+        if not row["answerable"]:
+            raise ValueError("an unsupported row must be answerable")
+        if row.get("unsupported_reason") not in UNSUPPORTED_REASONS:
+            raise ValueError(f"'unsupported_reason' must be one of {', '.join(UNSUPPORTED_REASONS)}, "
+                             f"got {row.get('unsupported_reason')!r}")
+        text = row.get("answer_text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(f"an unsupported row needs a non-empty 'answer_text', got {text!r}")
+        if present:
+            raise ValueError(f"an unsupported row carries no answer field, got {', '.join(present)}")
+    elif not row["answerable"]:
+        if present:
+            raise ValueError(f"an unanswerable row carries no answer field, got {', '.join(present)}")
+    else:
+        answer_type = row.get("answer_type")
+        if answer_type not in ANSWER_TYPES:
+            raise ValueError(f"'answer_type' must be one of {', '.join(ANSWER_TYPES)}, got {answer_type!r}")
+        if answer_type == "year":
+            numeric = [name for name in ("gold_answer_numeric", "answer_unit", "comparison") if name in row]
+            if numeric:
+                raise ValueError(f"a year row carries no {', '.join(numeric)}")
+            year, (low, high) = row.get("gold_answer"), YEAR_RANGE
+            if not (isinstance(year, dict) and set(year) == {"kind", "value"} and year["kind"] == "year"
+                    and type(year["value"]) is int and low <= year["value"] <= high):
+                raise ValueError(f"'gold_answer' of a year row must be {{\"kind\": \"year\", \"value\": an integer "
+                                 f"{low}-{high}}} and nothing else, got {year!r}")
+        else:
+            for name in ("gold_answer_numeric", "answer_unit", "comparison"):
+                if name not in row:
+                    raise ValueError(f"a {answer_type} row has no {name!r}")
+            unit = row["answer_unit"]
+            if not isinstance(unit, str):
+                raise ValueError(f"'answer_unit' must be a string, got {unit!r}")
+            kind = gold_unit_v2(unit)[0]
+            if kind != answer_type:
+                raise ValueError(f"answer_type {answer_type!r} does not match answer_unit {unit!r} (a {kind} unit)")
+            value = _finite_number(row["gold_answer_numeric"], "'gold_answer_numeric'")
+            if answer_type == "count" and (value < 0 or value != value.to_integral_value()):
+                raise ValueError(f"a count's 'gold_answer_numeric' must be an integer >= 0, "
+                                 f"got {row['gold_answer_numeric']!r}")
+            _check_comparison(row["comparison"])
+    if row["answerable"]:
+        evidence_pages(row)  # as in semantics 1: fail on an unexpected page id
+
+
+def _load_gold_v2(path: Path, rows: list[dict]) -> dict[str, dict]:
+    """Semantics 2: every row tagged v2 (else a mixed file) and valid, before any run is read."""
+    for row in rows:
+        if row.get("schema_version") != GOLD_SCHEMA_V2:
+            raise ValueError(f"{path}: gold id {row['id']!r} has schema_version {row.get('schema_version')!r}; "
+                             f"a file with {GOLD_SCHEMA_V2!r} rows must tag every row so (mixed schema)")
+    gold: dict[str, dict] = {}
+    for row in rows:
+        key = str(row["id"])
+        if key in gold:
+            raise ValueError(f"{path}: duplicate gold id {row['id']!r}")
+        try:
+            _check_gold_row_v2(row)
+        except ValueError as error:
+            raise ValueError(f"{path}: gold id {row['id']!r}: {error}") from None
+        gold[key] = row
+    return gold
 
 
 # --- corpus (read-only) ---------------------------------------------------------------------
@@ -308,15 +459,42 @@ def initial_retrieval(record: dict) -> list | None:
     return log[:boundary]
 
 
-def score_record(gold: dict, record: dict, corpus: Corpus | None = None, *, version: int | None = None) -> dict:
+def _verdict_v2(gold: dict, record: dict, is_answered: bool) -> tuple:
+    """Semantics 2 (R8-A2 [B-6]): ``(verdict, got, gold value, year got, gold year)``; the gold category
+    takes precedence over the record."""
+    if gold["evaluation"] == "unsupported":
+        return "not_evaluable", None, None, None, None
+    if not answerable(gold):
+        return ("answered_unanswerable" if is_answered else "abstained"), None, None, None, None
+    if gold["answer_type"] == "year":
+        year = gold["gold_answer"]["value"]
+        got_year = year_answer(record.get("answer")) if is_answered else None
+        verdict = ("not_answered" if not is_answered else "unit_mismatch" if got_year is None
+                   else "correct" if got_year == year else "wrong_value")
+        return verdict, None, None, got_year, year
+    gold_value = _decimal(gold["gold_answer_numeric"], f"gold {gold['id']} answer")
+    if not is_answered:
+        return "not_answered", None, gold_value, None, None
+    got = answer_in_gold_unit(record.get("answer"), gold["answer_unit"], semantics=2)
+    if got is None:
+        return "unit_mismatch", None, gold_value, None, None
+    return ("correct" if matches(got, gold_value, gold["comparison"]) else "wrong_value"), got, gold_value, None, None
+
+
+def score_record(gold: dict, record: dict, corpus: Corpus | None = None, *, version: int | None = None,
+                 semantics: int = 1) -> dict:
     """One gold question's row. ``version`` is the run's manifest version: 4 applies the version-4 column of
-    the spec §10.5 matrix and adds the initial-retrieval metrics; any other value keeps today's rules."""
+    the spec §10.5 matrix and adds the initial-retrieval metrics; any other value keeps today's rules.
+    ``semantics`` 2 (R8-A2) applies the v2 verdicts and adds ``answer_type``, ``evaluation`` and
+    ``unsupported_reason``, read from the gold row only; 1 keeps today's row."""
     v4 = version == ORCHESTRATOR_MANIFEST_VERSION
     initial = initial_retrieval(record) if v4 else None  # validated even without --db or an answerable gold
     is_answerable = answerable(gold)
     is_answered = record.get("status") == "answered"
     got = gold_value = None
-    if not is_answerable:
+    if semantics == 2:
+        verdict, got, gold_value, got_year, gold_year = _verdict_v2(gold, record, is_answered)
+    elif not is_answerable:
         verdict = "answered_unanswerable" if is_answered else "abstained"
     else:
         gold_value = _decimal(gold["gold_answer_numeric"], f"gold {gold['id']} answer")
@@ -335,7 +513,7 @@ def score_record(gold: dict, record: dict, corpus: Corpus | None = None, *, vers
     gold_pages, groups = evidence_pages(gold) if is_answerable else (set(), [])
     telemetry = record.get("telemetry") or {}
     tokens = telemetry.get("tokens") or {}
-    return {
+    row = {
         "id": gold["id"],
         "system": record.get("system"),
         "status": record.get("status"),
@@ -361,6 +539,16 @@ def score_record(gold: dict, record: dict, corpus: Corpus | None = None, *, vers
         "cost_usd": tokens.get("estimated_cost_usd"),
         "tokens_by_stage": telemetry.get("tokens_by_stage"),
     }
+    if semantics == 2:
+        evaluable = is_answerable and gold["evaluation"] == "scored"
+        if gold.get("answer_type") == "year":
+            row.update(answer_in_gold_unit=None if got_year is None else str(got_year), gold_answer=str(gold_year),
+                       relevant=(got_year is not None) if is_answered else None)
+        row.update(correct=None if verdict == "not_evaluable" else row["correct"],
+                   relevant=row["relevant"] if evaluable else None,
+                   answer_type=gold.get("answer_type"), evaluation=gold["evaluation"],
+                   unsupported_reason=gold.get("unsupported_reason"))
+    return row
 
 
 # --- inputs ---------------------------------------------------------------------------------
@@ -381,8 +569,11 @@ def _jsonl(path: Path) -> list[dict]:
 
 
 def load_gold(path: Path) -> dict[str, dict]:
+    rows = _jsonl(path)
+    if any(row.get("schema_version") == GOLD_SCHEMA_V2 for row in rows):  # semantics 2 (R8-A2)
+        return _load_gold_v2(path, rows)
     gold: dict[str, dict] = {}
-    for row in _jsonl(path):
+    for row in rows:
         key = str(row["id"])
         if key in gold:
             raise ValueError(f"{path}: duplicate gold id {row['id']!r}")
@@ -627,10 +818,11 @@ def percentile(values, q: float) -> float | None:
 INITIAL_RETRIEVAL_METRICS = tuple(f"initial_{metric}@{k}" for metric in ("recall", "precision") for k in K_VALUES)
 
 
-def summarize(rows: list[dict], *, version: int | None = None) -> dict:
+def summarize(rows: list[dict], *, version: int | None = None, semantics: int = 1) -> dict:
     """The run's aggregates. Version 4 (spec §10.5, plan P15) adds the initial-retrieval means and
     ``available_rows``: for each metric whose value can be unavailable, the number of rows that entered its
-    aggregate (an unavailable value leaves the denominator). Other versions are summarized as today."""
+    aggregate (an unavailable value leaves the denominator). Other versions are summarized as today.
+    Semantics 2 (R8-A2) recomputes the answer metrics over their populations (``_semantics_2_quality``)."""
     n = len(rows)
     answerable_rows = [r for r in rows if r["answerable"]]
     unanswerable_rows = [r for r in rows if not r["answerable"]]
@@ -718,16 +910,91 @@ def summarize(rows: list[dict], *, version: int | None = None) -> dict:
              for name in ("doc_hit", "doc_recall", "faithful", "citation_correct", "citation_page_precision")}
             | {name: sum(r[name] is not None for r in answerable_rows)
                for name in (*retrieval, *INITIAL_RETRIEVAL_METRICS)})
+    if semantics == 2:
+        _semantics_2_quality(summary, rows, hallucination is not None)
     return summary
 
 
-def by_question_type(rows: list[dict]) -> dict[str, dict]:
+# The row field each mean-based citation metric averages over the answered rows (``summarize``).
+_CITATION_FIELDS = {"faithfulness": "faithful", "citation_accuracy": "citation_correct",
+                    "citation_page_precision": "citation_page_precision", "citation_doc_hit": "doc_hit",
+                    "citation_doc_recall": "doc_recall"}
+
+
+def _semantics_2_quality(summary: dict, rows: list[dict], hallucination_computed: bool) -> None:
+    """R8-A2 populations, from the gold fields of the rows only: the answer metrics over AE (answerable and
+    evaluable), the numerical metrics over AEN (its quantity and count rows), abstention over U; citation,
+    retrieval and engineering metrics keep their semantics-1 populations. Adds ``population``,
+    ``denominators`` (the rows that entered each quality aggregate), the ``not_evaluable`` verdict count and,
+    descriptively, the record statuses of the unsupported rows (``not_evaluable_status``)."""
+    quality = summary["quality"]
+    answerable_rows = [r for r in rows if r["answerable"]]
+    unanswerable_rows = [r for r in rows if not r["answerable"]]
+    answered = [r for r in rows if r["answered"]]
+    unsupported = [r for r in answerable_rows if r["evaluation"] == "unsupported"]
+    evaluable = [r for r in answerable_rows if r["evaluation"] == "scored"]
+    numeric = [r for r in evaluable if r["answer_type"] in ("quantity", "count")]
+    answered_evaluable = [r for r in evaluable if r["answered"]]
+    errors = [Decimal(r["relative_error"]) for r in numeric if r["answered"] and r["relative_error"] is not None]
+    verdicts = Counter(r["verdict"] for r in rows)
+    evaluable_verdicts = Counter(r["verdict"] for r in evaluable)
+    correct = evaluable_verdicts["correct"]
+    quality.update({
+        "answer_accuracy": _rate(correct, len(evaluable)),
+        "numerical_accuracy_1pct": _rate(sum(e <= Decimal("0.01") for e in errors), len(numeric)),
+        "numerical_accuracy_0.1pct": _rate(sum(e <= Decimal("0.001") for e in errors), len(numeric)),
+        "median_relative_error": float(statistics.median(errors)) if errors else None,
+        "answer_relevance": _rate(sum(bool(r["relevant"]) for r in answered_evaluable), len(answered_evaluable)),
+        "false_abstention_rate": _rate(evaluable_verdicts["not_answered"], len(evaluable)),
+        "selective_accuracy": _rate(correct, len(answered_evaluable)),
+        "wrong_answer_rate": _rate(evaluable_verdicts["wrong_value"] + evaluable_verdicts["unit_mismatch"],
+                                   len(evaluable)),
+    })
+    counted = {"answer_accuracy": len(evaluable), "numerical_accuracy_1pct": len(numeric),
+               "numerical_accuracy_0.1pct": len(numeric), "median_relative_error": len(errors),
+               "answer_relevance": len(answered_evaluable),
+               "hallucination_rate": len(answered) if hallucination_computed else 0,
+               "abstention_accuracy": len(unanswerable_rows), "false_abstention_rate": len(evaluable),
+               "selective_accuracy": len(answered_evaluable), "wrong_answer_rate": len(evaluable)}
+
+    def denominator(name: str) -> int:
+        if name in counted:
+            return counted[name]
+        if name in _CITATION_FIELDS:
+            return sum(r[_CITATION_FIELDS[name]] is not None for r in answered)
+        return sum(r[name] is not None for r in answerable_rows)  # recall@K, precision@K, initial_*
+
+    summary["verdicts"] = {v: verdicts[v] for v in VERDICTS_V2}
+    summary["population"] = {
+        "gold": len(rows), "answerable": len(answerable_rows), "unanswerable": len(unanswerable_rows),
+        "not_evaluable": len(unsupported),
+        "not_evaluable_by_reason": dict(sorted(Counter(r["unsupported_reason"] for r in unsupported).items())),
+        "answerable_evaluable": len(evaluable), "answerable_evaluable_numeric": len(numeric),
+        "answerable_evaluable_year": sum(r["answer_type"] == "year" for r in evaluable),
+        "answerable_evaluable_sha256": population_sha256(sorted(str(r["id"]) for r in evaluable)),
+    }
+    summary["not_evaluable_status"] = dict(Counter(r["status"] for r in unsupported))
+    summary["denominators"] = {name: denominator(name) for name in quality}
+
+
+def confirmatory_ids(gold: dict[str, dict]) -> list[str]:
+    """Semantics 2: the frozen confirmatory population AE (answerable and evaluable) of the gold, sorted."""
+    return sorted((str(key) for key, row in gold.items() if answerable(row) and row.get("evaluation") == "scored"),
+                  key=str)
+
+
+def population_sha256(ids: list[str]) -> str:
+    """SHA-256 of ``"\\n".join(ids)`` in UTF-8: the identity of a population."""
+    return hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
+
+
+def by_question_type(rows: list[dict], *, semantics: int = 1) -> dict[str, dict]:
     out = {}
     for name in (*QUESTION_TYPES, "other"):
         subset = [r for r in rows if name in r["question_types"]]
         if not subset and name == "other":
             continue
-        summary = summarize(subset) if subset else None
+        summary = summarize(subset, semantics=semantics) if subset else None
         out[name] = {"n": len(subset)} | ({} if summary is None else {
             "answer_accuracy": summary["quality"]["answer_accuracy"],
             "abstention_accuracy": summary["quality"]["abstention_accuracy"],
@@ -738,27 +1005,73 @@ def by_question_type(rows: list[dict]) -> dict[str, dict]:
             "llm_calls_mean": summary["engineering"]["llm_calls_mean"],
             "latency_p50_s": summary["engineering"]["latency_p50_s"],
         })
+        if semantics == 2 and summary is not None:  # R8-A2: each quality metric's denominator, apart from n
+            out[name]["denominators"] = {metric: summary["denominators"][metric] for metric in
+                                         ("answer_accuracy", "abstention_accuracy", "faithfulness",
+                                          "hallucination_rate", "recall@5")}
     return out
 
 
-def by_review_status(rows: list[dict]) -> dict[str, dict]:
+def by_review_status(rows: list[dict], *, semantics: int = 1) -> dict[str, dict]:
     groups: dict[str, list[dict]] = {}
     for r in rows:
         groups.setdefault(r["review_status"] or "unknown", []).append(r)
-    return {k: {"n": len(g), "answer_accuracy": summarize(g)["quality"]["answer_accuracy"]}
-            for k, g in sorted(groups.items())}
+    out = {}
+    for k, g in sorted(groups.items()):
+        summary = summarize(g, semantics=semantics)
+        out[k] = {"n": len(g), "answer_accuracy": summary["quality"]["answer_accuracy"]}
+        if semantics == 2:  # R8-A2: the accuracy denominator, apart from n
+            out[k]["denominators"] = {"answer_accuracy": summary["denominators"]["answer_accuracy"]}
+    return out
 
 
-def consistency(runs: list[list[dict]]) -> dict | None:
-    """Agreement across repeated runs of one system, over the questions every run scored."""
+def _population_rows(rows: list[dict], ids: list[str], what: str, *, unanswerable: bool = False) -> dict[str, dict]:
+    """Semantics 2: ``{id: row}`` for exactly the population ``ids`` of one compared run. A duplicate id in the
+    run or the population, an id without a record, or an id outside its population (answerable and evaluable;
+    with ``unanswerable``, unanswerable) refuses: the population is never shrunk or intersected."""
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{what}: the population has a duplicate id")
+    by_id: dict[str, dict] = {}
+    for row in rows:
+        key = str(row["id"])
+        if key in by_id:
+            raise ValueError(f"{what}: duplicate id {key!r} in a compared run")
+        by_id[key] = row
+    missing = [key for key in ids if key not in by_id]
+    if missing:
+        raise ValueError(f"{what}: population id {missing[0]!r} has no record in a compared run "
+                         f"({len(missing)} missing)")
+    for key in ids:
+        row = by_id[key]
+        inside = (not row["answerable"]) if unanswerable else (row["answerable"] and row.get("evaluation") == "scored")
+        if not inside:
+            expected = "unanswerable" if unanswerable else "answerable and evaluable"
+            raise ValueError(f"{what}: id {key!r} is not {expected}")
+    return {key: by_id[key] for key in ids}
+
+
+def _population_fields(population: list[str]) -> dict:
+    return {"population": CONFIRMATORY_POPULATION, "population_sha256": population_sha256(population)}
+
+
+def consistency(runs: list[list[dict]], *, population: list[str] | None = None) -> dict | None:
+    """Agreement across repeated runs of one system, over the questions every run scored; with ``population``
+    (semantics 2), over exactly those ids, which every run must contain."""
     if len(runs) < 2:
         return None
-    maps = [{r["id"]: r for r in rows} for rows in runs]
-    common = sorted(set.intersection(*(set(m) for m in maps)), key=str)
+    if population is not None:
+        maps = [_population_rows(rows, population, "consistency") for rows in runs]
+        common = list(population)
+    else:
+        maps = [{r["id"]: r for r in rows} for rows in runs]
+        common = sorted(set.intersection(*(set(m) for m in maps)), key=str)
     same_answer = sum(len({(m[i]["verdict"], m[i]["answer_in_gold_unit"]) for m in maps}) == 1 for i in common)
     same_correctness = sum(len({m[i]["correct"] for m in maps}) == 1 for i in common)
-    return {"runs": len(runs), "n": len(common), "answer_consistency": _rate(same_answer, len(common)),
-            "correctness_consistency": _rate(same_correctness, len(common))}
+    out = {"runs": len(runs), "n": len(common), "answer_consistency": _rate(same_answer, len(common)),
+           "correctness_consistency": _rate(same_correctness, len(common))}
+    if population is not None:
+        out.update(_population_fields(population))
+    return out
 
 
 def mcnemar_exact(only_a: int, only_b: int) -> float:
@@ -770,16 +1083,39 @@ def mcnemar_exact(only_a: int, only_b: int) -> float:
     return min(1.0, 2 * tail)
 
 
-def paired(rows_a: list[dict], rows_b: list[dict]) -> dict:
-    a = {r["id"]: r["correct"] for r in rows_a}
-    b = {r["id"]: r["correct"] for r in rows_b}
-    common = sorted(set(a) & set(b), key=str)
+def paired(rows_a: list[dict], rows_b: list[dict], *, population: list[str] | None = None) -> dict:
+    """Exact McNemar over the ids both runs scored; with ``population`` (semantics 2), over exactly those ids,
+    which both runs must contain."""
+    if population is not None:
+        a = {key: row["correct"] for key, row in _population_rows(rows_a, population, "paired").items()}
+        b = {key: row["correct"] for key, row in _population_rows(rows_b, population, "paired").items()}
+        common = list(population)
+    else:
+        a = {r["id"]: r["correct"] for r in rows_a}
+        b = {r["id"]: r["correct"] for r in rows_b}
+        common = sorted(set(a) & set(b), key=str)
     both = sum(a[i] and b[i] for i in common)
     only_a = sum(a[i] and not b[i] for i in common)
     only_b = sum(b[i] and not a[i] for i in common)
-    return {"n": len(common), "both_correct": both, "only_a_correct": only_a, "only_b_correct": only_b,
-            "neither_correct": len(common) - both - only_a - only_b,
-            "mcnemar_exact_p": mcnemar_exact(only_a, only_b)}
+    out = {"n": len(common), "both_correct": both, "only_a_correct": only_a, "only_b_correct": only_b,
+           "neither_correct": len(common) - both - only_a - only_b,
+           "mcnemar_exact_p": mcnemar_exact(only_a, only_b)}
+    if population is not None:
+        out.update(_population_fields(population))
+    return out
+
+
+def paired_abstention(rows_a: list[dict], rows_b: list[dict], *, ids: list[str]) -> dict:
+    """Semantics 2: the paired abstention counts over the unanswerable ``ids``, which both runs must contain."""
+    a = {key: row["verdict"] == "abstained"
+         for key, row in _population_rows(rows_a, ids, "paired_abstention", unanswerable=True).items()}
+    b = {key: row["verdict"] == "abstained"
+         for key, row in _population_rows(rows_b, ids, "paired_abstention", unanswerable=True).items()}
+    both = sum(a[i] and b[i] for i in ids)
+    only_a = sum(a[i] and not b[i] for i in ids)
+    only_b = sum(b[i] and not a[i] for i in ids)
+    return {"n": len(ids), "both_abstained": both, "only_a_abstained": only_a, "only_b_abstained": only_b,
+            "neither_abstained": len(ids) - both - only_a - only_b}
 
 
 BOOTSTRAP_LEVEL = 0.95
@@ -794,7 +1130,8 @@ def _rows_by_id(rows: list[dict], run: str) -> dict:
     return out
 
 
-def paired_bootstrap(rows_a: list[dict], rows_b: list[dict], *, seed: int, resamples: int) -> dict:
+def paired_bootstrap(rows_a: list[dict], rows_b: list[dict], *, seed: int, resamples: int,
+                     population: list[str] | None = None) -> dict:
     """Paired bootstrap 95% percentile interval of the ``answer_accuracy`` difference b − a (spec §10.5 A4,
     plan P16), over the answerable questions both runs scored, matched by id.
 
@@ -802,20 +1139,29 @@ def paired_bootstrap(rows_a: list[dict], rows_b: list[dict], *, seed: int, resam
     the accuracy difference over those questions. ``random.Random(seed)`` draws ``resamples`` resamples
     of the questions with replacement, each question's pair kept together; with the resampled differences
     ``d`` sorted, ``low = d[floor(0.025·R)]`` and ``high = d[ceil(0.975·R) − 1]`` (exact integer
-    arithmetic). Without a common answerable question the difference and interval are None."""
+    arithmetic). Without a common answerable question the difference and interval are None.
+
+    With ``population`` (semantics 2), the questions are exactly those ids, which both runs must contain."""
     if type(seed) is not int:
         raise ValueError(f"paired_bootstrap: seed must be an integer, got {seed!r}")
     if type(resamples) is not int or resamples < 1:
         raise ValueError(f"paired_bootstrap: resamples must be a positive integer, got {resamples!r}")
-    a, b = _rows_by_id(rows_a, "a"), _rows_by_id(rows_b, "b")
-    common = sorted(set(a) & set(b), key=str)
-    for key in common:
-        if a[key]["answerable"] != b[key]["answerable"]:
-            raise ValueError(f"paired_bootstrap: id {key!r} is answerable in one run only")
-    differences = [int(b[key]["correct"]) - int(a[key]["correct"]) for key in common if a[key]["answerable"]]
+    if population is not None:
+        a = _population_rows(rows_a, population, "paired_bootstrap")
+        b = _population_rows(rows_b, population, "paired_bootstrap")
+        differences = [int(b[key]["correct"]) - int(a[key]["correct"]) for key in population]
+    else:
+        a, b = _rows_by_id(rows_a, "a"), _rows_by_id(rows_b, "b")
+        common = sorted(set(a) & set(b), key=str)
+        for key in common:
+            if a[key]["answerable"] != b[key]["answerable"]:
+                raise ValueError(f"paired_bootstrap: id {key!r} is answerable in one run only")
+        differences = [int(b[key]["correct"]) - int(a[key]["correct"]) for key in common if a[key]["answerable"]]
     n = len(differences)
     out = {"metric": "answer_accuracy", "difference": None, "low": None, "high": None, "questions": n,
            "resamples": resamples, "seed": seed, "level": BOOTSTRAP_LEVEL}
+    if population is not None:
+        out.update(_population_fields(population))
     if not n:
         return out
     rng = random.Random(seed)
@@ -825,7 +1171,14 @@ def paired_bootstrap(rows_a: list[dict], rows_b: list[dict], *, seed: int, resam
     return out
 
 
-def paired_by_type(rows_a: list[dict], rows_b: list[dict]) -> dict[str, dict]:
+def paired_by_type(rows_a: list[dict], rows_b: list[dict], *, population: list[str] | None = None) -> dict[str, dict]:
+    """``paired`` per question type; with ``population`` (semantics 2), over the population ids of each type
+    (the types come from the gold fields of the rows)."""
+    if population is not None:
+        selected = _population_rows(rows_a, population, "paired_by_type")
+        types = {key: row["question_types"] for key, row in selected.items()}
+        return {name: paired(rows_a, rows_b, population=[key for key in population if name in types[key]])
+                for name in QUESTION_TYPES}
     return {name: paired([r for r in rows_a if name in r["question_types"]],
                          [r for r in rows_b if name in r["question_types"]])
             for name in QUESTION_TYPES}
@@ -850,9 +1203,11 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
              comparison_types: dict | None, consistencies: dict[str, dict | None],
              identities: dict[str, RunIdentity] | None = None, note: str | None = None,
              consistency_labels: dict[str, str] | None = None, paired_label: str = "exploratory",
-             version: int | None = None, bootstrap: dict | None = None) -> str:
+             version: int | None = None, bootstrap: dict | None = None, semantics: int = 1,
+             scope: str | None = None, abstention: dict | None = None) -> str:
     """The Markdown report. Version 4 adds the initial-retrieval rows, the available-row counts and the
-    paired bootstrap line (plan P15); other versions print as today."""
+    paired bootstrap line (plan P15); other versions print as today. Semantics 2 (R8-A2) adds the scope line
+    (first), the population line, the ``not_evaluable`` row and the paired abstention table."""
     v4 = version == ORCHESTRATOR_MANIFEST_VERSION
     names = list(summaries)
     q = {n: summaries[n]["quality"] for n in names}
@@ -871,6 +1226,9 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
                     ("Citation page precision", cells(q, "citation_page_precision")),
                     ("Cites a gold document", cells(q, "citation_doc_hit")),
                     ("Gold documents cited (recall)", cells(q, "citation_doc_recall"))]
+    if semantics == 2:
+        quality_rows.insert(1, ("Not evaluable (questions)",
+                                [str(summaries[n]["verdicts"]["not_evaluable"]) for n in names]))
     quality_rows += [(f"Recall@{k}", cells(q, f"recall@{k}")) for k in K_VALUES]
     quality_rows += [(f"Precision@{k}", cells(q, f"precision@{k}")) for k in K_VALUES]
     if v4:  # the first accepted plan's initial gather only (spec §10.5 A5)
@@ -904,6 +1262,17 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
                          [_pct((consistencies.get(n.split("#")[0]) or {}).get("answer_consistency"))
                           for n in names])]
     lines = []
+    if semantics == 2:
+        population = summaries[names[0]]["population"]
+        reasons = ", ".join(f"{reason} {count}" for reason, count in population["not_evaluable_by_reason"].items())
+        lines += [f"Scoring semantics 2 (gold schema {GOLD_SCHEMA_V2}), scope {scope}"
+                  + ("; the gold is a subset of the runs' questions, so the paired and consistency results are "
+                     "exploratory." if scope == "subset" else "."),
+                  f"Population: {population['answerable_evaluable']} answerable and evaluable questions "
+                  f"({population['answerable_evaluable_numeric']} numeric, {population['answerable_evaluable_year']} "
+                  f"year; ids SHA-256 {population['answerable_evaluable_sha256'][:12]}), "
+                  f"{population['not_evaluable']} not evaluable ({reasons or 'none'}), "
+                  f"{population['unanswerable']} unanswerable.", ""]
     if identities:
         lines += ["## Runs"]
         lines += [f"- {n}: official={str(i.official).lower()}, commit={i.commit or '-'}, "
@@ -938,7 +1307,11 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
             continue
         n_questions = max(types[n].get(name, {}).get("n", 0) for n in names)
         metric = "abstention_accuracy" if name == "unanswerable" else "answer_accuracy"
-        type_rows.append((f"{name} (n={n_questions})", [_pct(types[n].get(name, {}).get(metric)) for n in names]))
+        label = f"{name} (n={n_questions})"
+        if semantics == 2:  # the metric's denominator, apart from the subgroup's row count (R8-A2)
+            denominator = max(types[n].get(name, {}).get("denominators", {}).get(metric, 0) for n in names)
+            label = f"{name} (n={n_questions}, denominator {denominator})"
+        type_rows.append((label, [_pct(types[n].get(name, {}).get(metric)) for n in names]))
     lines += _table(names, type_rows)
     if comparison is not None:
         a, b = names[0], next(n for n in names if n.split("#")[0] != names[0].split("#")[0])
@@ -950,12 +1323,17 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
             interval = ("no answerable question in common" if bootstrap["difference"] is None else
                         f"{100 * bootstrap['difference']:+.1f} points, "
                         f"{bootstrap['level']:.0%} interval [{100 * bootstrap['low']:+.1f}, {100 * bootstrap['high']:+.1f}]")
-            lines.append(f"Paired bootstrap, answer accuracy {b} − {a} over {bootstrap['questions']} answerable "
+            questions = "answerable and evaluable" if semantics == 2 else "answerable"
+            lines.append(f"Paired bootstrap, answer accuracy {b} − {a} over {bootstrap['questions']} {questions} "
                          f"questions: {interval} ({bootstrap['resamples']} resamples, seed {bootstrap['seed']}).")
         for name, p in (comparison_types or {}).items():
             if p["n"]:
                 lines.append(f"- {name} (n={p['n']}): only {a} {p['only_a_correct']}, only {b} "
                              f"{p['only_b_correct']}, p = {p['mcnemar_exact_p']:.4g}")
+        if abstention is not None:
+            lines += ["", f"## Paired abstention: {a} vs {b} (over {abstention['n']} unanswerable questions)",
+                      f"Both abstained {abstention['both_abstained']}, only {a} {abstention['only_a_abstained']}, "
+                      f"only {b} {abstention['only_b_abstained']}, neither {abstention['neither_abstained']}."]
     return "\n".join(lines)
 
 
@@ -990,9 +1368,23 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         gold = load_gold(args.gold)
+    except ValueError as error:
+        parser.error(str(error))
+    semantics = gold_semantics(gold)  # R8-A2: from the gold tag; there is no flag
+    gold_sha256 = hashlib.sha256(args.gold.read_bytes()).hexdigest() if semantics == 2 else None
+    if semantics == 2 and args.allow_partial:
+        parser.error(f"--allow-partial is refused for a {GOLD_SCHEMA_V2} gold (scoring semantics 2 scores "
+                     "complete runs only)")
+    try:
         runs = [load_run(path, gold) for path in args.run]
     except ValueError as error:
         parser.error(str(error))
+    if semantics == 2:
+        for (_, _, identity), path in zip(runs, args.run):
+            if identity.manifest_version != ORCHESTRATOR_MANIFEST_VERSION:
+                found = "no manifest" if identity.manifest_version is None else f"version {identity.manifest_version}"
+                parser.error(f"{path}: a {GOLD_SCHEMA_V2} gold (scoring semantics 2) needs manifest version "
+                             f"{ORCHESTRATOR_MANIFEST_VERSION} runs, got {found}")
     note = check_fingerprints([identity for _, _, identity in runs])
     check_comparability([identity for _, _, identity in runs])
     systems = list(dict.fromkeys(system for system, _, _ in runs))
@@ -1000,6 +1392,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"runs of more than two systems: {systems}")
     for (_, records, _), path in zip(runs, args.run):
         missing = len(gold) - len(records)
+        if missing and semantics == 2:
+            parser.error(f"{path} misses {missing} of {len(gold)} gold ids; scoring semantics 2 scores complete "
+                         "runs only")
         if missing and not args.allow_partial:
             parser.error(f"{path} misses {missing} of {len(gold)} gold ids; pass --allow-partial to score it")
 
@@ -1027,27 +1422,44 @@ def main(argv: list[str] | None = None) -> int:
             label = system if seen[system] == 1 else f"{system}#{seen[system]}"
             labels.append(label)
             identities[label] = identity
-            rows[label] = [score_record(gold[key], record, corpus, version=version) for key, record in records.items()]
+            rows[label] = [score_record(gold[key], record, corpus, version=version, semantics=semantics)
+                           for key, record in records.items()]
     finally:
         if corpus is not None:
             corpus.close()
-    summaries = {label: summarize(rows[label], version=version) for label in labels}
-    types = {label: by_question_type(rows[label]) for label in labels}
-    consistencies = {system: consistency([rows[l] for l in labels if l.split("#")[0] == system])
+    # Semantics 2: the frozen confirmatory population of the gold (never an intersection of run ids), the
+    # records outside the gold per run, and the scope (R8-A2 [B-2]).
+    population = confirmatory_ids(gold) if semantics == 2 else None
+    extra_record_ids = scope = abstention = None
+    if semantics == 2:
+        extra_record_ids = {label: len({str(r["id"]) for r in _jsonl(path)} - set(gold))
+                            for label, path in zip(labels, args.run)}
+        scope = "full" if not any(extra_record_ids.values()) else "subset"
+    summaries = {label: summarize(rows[label], version=version, semantics=semantics) for label in labels}
+    types = {label: by_question_type(rows[label], semantics=semantics) for label in labels}
+    consistencies = {system: consistency([rows[l] for l in labels if l.split("#")[0] == system],
+                                         population=population)
                      for system in systems}
     comparison = comparison_types = bootstrap = None
     if len(systems) == 2:
-        comparison = paired(rows[systems[0]], rows[systems[1]])
-        comparison_types = paired_by_type(rows[systems[0]], rows[systems[1]])
+        comparison = paired(rows[systems[0]], rows[systems[1]], population=population)
+        comparison_types = paired_by_type(rows[systems[0]], rows[systems[1]], population=population)
         if v4:  # next to ``paired``, which stays unchanged (spec §10.5 A4, plan P15)
             bootstrap = paired_bootstrap(rows[systems[0]], rows[systems[1]], seed=args.bootstrap_seed,
-                                         resamples=args.bootstrap_resamples)
+                                         resamples=args.bootstrap_resamples, population=population)
+        if semantics == 2:
+            abstention = paired_abstention(rows[systems[0]], rows[systems[1]],
+                                           ids=sorted((key for key in gold if not answerable(gold[key])), key=str))
     report_labels = list(labels)
     consistency_labels = {system: run_label([identities[l] for l in labels if l.split("#")[0] == system])
                           for system in systems}
     paired_label = run_label([identities[next(l for l in labels if l.split("#")[0] == s)] for s in systems])
+    if scope == "subset":  # whatever the runs' provenance; their identity block is unchanged
+        consistency_labels = {system: "exploratory" for system in consistency_labels}
+        paired_label = "exploratory"
     print(markdown(summaries, types, comparison, comparison_types, consistencies, identities, note,
-                   consistency_labels, paired_label, version=version, bootstrap=bootstrap))
+                   consistency_labels, paired_label, version=version, bootstrap=bootstrap, semantics=semantics,
+                   scope=scope, abstention=abstention))
     if corpus is None:
         print("\n(No --db: faithfulness, citation, hallucination and retrieval metrics were not computed.)")
     if args.out_dir is not None:
@@ -1059,7 +1471,8 @@ def main(argv: list[str] | None = None) -> int:
                    "runs": {label: str(path.resolve()) for label, path in zip(labels, args.run)},
                    "db": None if args.db is None else str(args.db.resolve()),
                    "systems": summaries, "by_question_type": types,
-                   "by_gold_review_status": {label: by_review_status(rows[label]) for label in labels},
+                   "by_gold_review_status": {label: by_review_status(rows[label], semantics=semantics)
+                                             for label in labels},
                    "consistency": consistencies, "paired": comparison,
                    **({"paired_bootstrap": bootstrap} if v4 else {}),
                    "paired_by_question_type": comparison_types,
@@ -1068,6 +1481,10 @@ def main(argv: list[str] | None = None) -> int:
                                 for label, i in identities.items()},
                    "semantic_note": note,
                    "consistency_label": consistency_labels, "paired_label": paired_label}
+        if semantics == 2:  # R8-A2 outputs: added keys only
+            summary = {"scoring_semantics": 2, "scoring_scope": scope, **summary,
+                       "extra_record_ids": extra_record_ids, "paired_abstention": abstention}
+            summary["gold"].update(schema_version=GOLD_SCHEMA_V2, sha256=gold_sha256)
         (args.out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
                                                    encoding="utf-8")
     return 0
