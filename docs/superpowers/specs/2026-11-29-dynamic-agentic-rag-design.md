@@ -20,6 +20,31 @@ records, the sidecar and the scorer are unchanged.
 |---|---|---|
 | A1 | Adaptive records carry `telemetry.locator_calls`, the authoritative locator invocation count, on the run and the error path | §8.3, §11.7 |
 
+**Amendment R8-A2 (2026-12-07, post-freeze, scorer only).** The human owner
+authorized this narrow amendment in chat on 2026-12-07. The file as amended by R8-A1 (SHA-256
+`925137e549b0e339ad49abc35f4fc2eb223eed8c81889032c750514f0408d8bb`) stays the historical
+baseline; this paragraph, its table and the places marked R8-A2 below (§10.5, §11.9, §12, §13)
+are the only changes from it.
+Rationale: the protocol-freeze answer-type assessment found that about 8% of the eligible
+held-out pool has a natural answer that is a year, an amount in VND per share or a number of
+days. The scorer cannot express these answers and scores them `unit_mismatch` whatever the system
+answers. Substituting a numeric answer would change the questions' natural semantics. The runtime
+already produces these answer kinds, so only evaluation changes. The same review found that the
+exact McNemar test counted correct abstention on unanswerable questions while `answer_accuracy`
+and the bootstrap did not. The confirmatory test and its estimate must use one population.
+Runtime, solver, gates, retrieval, the semantic layer, orchestration, the manifest and the
+experiment image are unchanged, and so is the scoring of every gold file without the v2 tag.
+
+| Item | Change | Sections |
+|---|---|---|
+| A2-1 | A gold file that carries the `vifinqa_gold_evidence_v2` tag selects scoring semantics 2. Every other gold file is validated, scored and written exactly as before | §10.5 |
+| A2-2 | Semantics 2 adds a `year` answer type scored by exact integer match, the units `VND per share` and `days`, and the verdict `not_evaluable`. Validation and evaluation eligibility come from the frozen gold only | §10.5 |
+| A2-3 | Semantics 2 defines populations and denominators explicitly. `answer_accuracy`, exact McNemar, the paired bootstrap and replicate consistency use one frozen population: answerable and evaluable. Abstention is reported separately | §10.5 |
+| A2-4 | Semantics 2 validation refuses invalid rows, mixed schemas, partial runs and non-version-4 runs. A subset of the gold is labelled exploratory | §10.5, §11.9 |
+| A2-5 | Tests | §11.9 |
+| A2-6 | Limitations | §12 |
+| A2-7 | Open-items row | §13 |
+
 **Revision R1 (same day).** Addresses the first independent review (REVISION REQUIRED, findings
 F1–F7). Decisions 1–5 and the E2 direction are unchanged.
 
@@ -1048,12 +1073,17 @@ No dataset is created or annotated without approval. The options:
 ### 10.5 Evaluation framework across arms
 
 **Reuse.** All three arms are scored by the existing scorer (`scripts/score_experiment.py`), the
-framework of the Advanced RAG baseline. Metric definitions, verdicts, scoring rules and numerical
-tolerances (1% and 0.1%, `summarize`, `:526-559`) are unchanged. Scoring reads no system name, and
+framework of the Advanced RAG baseline. For every gold file without the gold-schema-v2 tag,
+validation, metric definitions, verdicts, scoring rules, numerical tolerances (1% and 0.1%,
+`summarize`, `:526-559`) and outputs are unchanged. A gold file with the tag is scored by scoring
+semantics 2 (R8-A2, below), which keeps the tolerances and every existing unit, verdict and
+formula. Scoring reads no system name, and
 the scorer validates no system name or reason code: the new systems and the codes
 `evidence_omitted` and `orchestrator_invalid` appear in `not_answered_reasons` as they are, so
 accepting them needs tests, not a code change. The scorer change (§13) is limited to the items
-below. It adds no metric except the bootstrap interval and the initial-retrieval split.
+below. It adds no metric except the bootstrap interval and the initial-retrieval split. R8-A2 adds
+no metric. It adds one answer type, two units, one verdict, explicit populations, a scoring scope,
+and the paired-abstention count table.
 
 **Manifest version 4 (provenance, A1).**
 - Every arm writes version 4. The manifest gains one key, `orchestrator`: the `OrchestratorConfig`
@@ -1198,6 +1228,143 @@ decided on its own row. A missing annotation affects only the metrics whose row 
     `recall@K`; the `answerable` label for the hallucination rate and abstention. A missing
     annotation makes only its own metrics unavailable (version 4); each is reported with its
     available-row count.
+
+**Gold schema v2 and scoring semantics 2 (R8-A2).**
+- **Selection [B-1].**
+  - A gold file in which **any** row carries `schema_version: "vifinqa_gold_evidence_v2"` is
+    under the v2 contract. Every row must then carry that exact value, or the file is refused
+    (mixed schema).
+  - A file in which no row carries the v2 value is scored by semantics 1. Semantics 1 accepts,
+    refuses, scores and writes exactly what the scorer did before R8-A2, whatever other
+    `schema_version` value it carries. In particular:
+    - extra fields (including `gold_answer`) are ignored;
+    - unanswerable rows are not unit-checked;
+    - an answerable row with an unknown unit (including `VND per share`, `days`, `year`) is
+      refused as an unknown unit;
+    - an answerable row without `gold_answer_numeric`, `answer_unit` or `comparison` is refused
+      as a missing field.
+  - There is no flag.
+- **Row contract (v2).** It is validated in full when the gold is loaded, before any run is read.
+  No check depends on a record [B-3].
+  - `answerable` is required and is a strict bool.
+  - `evaluation` is required: `scored` or `unsupported`.
+  - An `unsupported` row:
+    - is answerable;
+    - carries `unsupported_reason` in {`ticker`, `boolean`, `compound`};
+    - carries a non-empty `answer_text`;
+    - carries no answer field (`answer_type`, `gold_answer_numeric`, `answer_unit`,
+      `comparison`, `gold_answer`).
+  - An unanswerable row is `scored` and carries no answer field.
+  - A scored answerable row carries `answer_type` in {`quantity`, `count`, `year`}.
+    - `quantity`:
+      - `answer_unit` is a v1 unit or a v2 unit of kind quantity;
+      - `gold_answer_numeric` is a JSON string or number (not a bool) that parses as a finite
+        decimal;
+      - `comparison` is valid (below).
+    - `count`:
+      - `answer_unit` is `count`;
+      - `gold_answer_numeric` is as for `quantity` and is also an integer ≥ 0;
+      - `comparison` is valid.
+    - `year`:
+      - `gold_answer` is `{"kind": "year", "value": <JSON integer, not a bool, 1900–2100>}` with
+        no other key;
+      - none of `gold_answer_numeric`, `answer_unit`, `comparison` is present.
+  - **A valid `comparison` [B-3]** is an object with exactly the keys of one mode:
+    - `{"mode": "exact_decimal", "rounding": "none"}`;
+    - `{"mode": "absolute_tolerance", "tolerance": t, "rounding": "none"}`;
+    - `{"mode": "math_isclose", "relative_tolerance": r, "absolute_tolerance": a, "rounding": "none"}`.
+
+    Each of `t`, `r` and `a` is a JSON string or number (not a bool) that parses as a finite
+    decimal ≥ 0. Any other mode, key or `rounding` value is refused. These are the rules that
+    `matches` already applies, so a gold row that loads can never fail at comparison time.
+  - Evidence fields are validated as in v1 (`evidence_pages`) for every answerable row. Other
+    fields are ignored.
+  - Every refusal names the id and the rule.
+- **Units (v2 only).** These are added to the v1 units:
+  - `VND per share`: kind quantity, record dimension `money_per_share`, scale 1;
+  - `days`: kind quantity, record dimension `days`, scale 1.
+
+  They are exact spellings with no aliases.
+- **Verdicts (v2) [B-6].** The gold category takes precedence over the record:
+  - an `unsupported` row is `not_evaluable` whatever the record's status or answer, with
+    `correct` null and its status and reason kept;
+  - an unanswerable row is as v1: `answered_unanswerable` if answered, else `abstained`;
+  - a scored answerable row that is not answered (any status other than `answered`, including
+    `error`, `refused` and `clarify`) is `not_answered`;
+  - a scored answerable `quantity` or `count` row that is answered follows the v1 rule;
+  - a scored answerable `year` row that is answered is:
+    - `correct` iff `answer.kind == "year"` and the value is an integer (not a bool) equal to
+      the gold year;
+    - `wrong_value` for a different integer;
+    - `unit_mismatch` for any other kind or value type.
+
+    It has no relative error, so it never enters `median_relative_error` or
+    `numerical_accuracy_*`.
+- **Eligibility.** `not_evaluable` and every population below are computed from the gold alone,
+  before any record is read. A record's status or answer, right or wrong, never moves a question
+  between populations. A system that returns an unsupported or unexpected answer kind for a scored
+  row gets `unit_mismatch`, never `not_evaluable`.
+- **Populations and denominators (v2).**
+  - Notation:
+    - G: the gold rows;
+    - A: answerable rows; U: unanswerable rows;
+    - N: `unsupported` rows;
+    - AE = A \ N, the **confirmatory population**;
+    - AEN: the rows of AE whose `answer_type` is `quantity` or `count`.
+  - `answer_accuracy`, `false_abstention_rate` and `wrong_answer_rate` are over AE.
+  - `selective_accuracy` and `answer_relevance` are over the answered rows of AE.
+  - `numerical_accuracy_1pct`, `numerical_accuracy_0.1pct` and `median_relative_error` are over
+    AEN (answered rows with an error, for the median).
+  - `abstention_accuracy` is over U.
+  - Evidence, citation, retrieval and engineering metrics keep their semantics-1 populations
+    (unsupported rows included: they do not read the answer).
+  - Every quality metric reports its denominator. The summary reports |G|, |A|, |U|, |N| by
+    reason, |AE|, |AEN| and the SHA-256 of the sorted AE ids.
+- **Paired statistics (v2).**
+  - `paired` (exact McNemar), `paired_by_type`, `paired_bootstrap` and `consistency` take the
+    frozen AE id list from the gold. They never intersect run ids.
+  - Every AE id must have exactly one record in every compared run, or the invocation is refused.
+    So the arms are paired on identical ids, and a missing record can never shrink the population.
+  - Abstention is reported separately: per run, `abstention_accuracy` over U; for two systems, a
+    paired count table over U (both abstained, only a, only b, neither).
+- **Runs (v2).**
+  - Every run must be manifest version 4.
+  - `--allow-partial` is refused.
+  - A run missing any gold id is refused.
+  - Records whose id is not in the gold are counted per run (`extra_record_ids`).
+- **Scoring scope [B-2].**
+  - `scoring_scope` is `full` iff every run's set of record ids equals the gold's set of ids.
+    Otherwise it is `subset`; for example, an evidence-dependent subset gold scored against
+    full-holdout runs.
+  - Under `subset`, the paired and consistency labels are `exploratory` whatever the runs'
+    provenance, and the Markdown report says so in its first line. The runs' identity block is
+    unchanged.
+  - Only a `full`-scope invocation can carry the `official` label. An official result also
+    requires the provenance bindings below: the frozen gold hash, the frozen AE hash, and the
+    frozen question-file hash in every run manifest.
+- **Outputs (v2).** These keys are added; none are removed or renamed:
+  - `scoring_semantics: 2` and `scoring_scope`;
+  - `gold.schema_version` and `gold.sha256`;
+  - the `not_evaluable` verdict count;
+  - `population`, `denominators` and `extra_record_ids`;
+  - the `population` field of the paired outputs, and `paired_abstention`.
+
+  Semantics-1 outputs are byte-identical to before R8-A2.
+- **Scoring provenance.** Official scoring records:
+  - the scorer commit and the scorer file's SHA-256;
+  - the image identity and its dependency lock;
+  - the arguments, including the bootstrap seed and resample count;
+  - the SHA-256 of every input (gold, run files and their sidecars, corpus) and of every output.
+
+  An official result requires all of these:
+  - `scoring_semantics: 2` and `scoring_scope: full`;
+  - the gold SHA-256 and the AE-id SHA-256 equal to the values frozen with the protocol;
+  - every run manifest's `dataset.sha256` equal to the frozen question-file hash.
+
+  A scorer used from a later commit than the run image may differ from the image's source only in
+  the scorer file, apart from this amendment's own spec and plan text. The corpus must be a
+  single sealed file: SQLite rollback-journal format with no `-wal`, `-shm` or `-journal`
+  companion. Otherwise scoring stops [B-7].
 
 **Action, fork and recovery statistics.** Per-arm counts of forks reached, actions chosen,
 re-asks, replans, gathers, and recoveries (an answer reached after a failure observation) come
@@ -1511,6 +1678,20 @@ Scenarios that trigger none of these must give equal behavioural fields.
 | Every unavailable value above | left out of its denominator; the available-row count is reported |
 | The same questions in a version-3 run or a run without a manifest | scored as today, by the historical column (`precision@K` `null` without a group) |
 | Version-4 run; citation outside non-empty `gold_documents` | wrong, as today |
+| R8-A2: any gold file without the v2 tag (every existing scorer test, golden and historical gold, any other `schema_version` value) | validated, scored and written byte-identically to the pre-R8-A2 scorer (raw `summary.json`, `scores.jsonl` and Markdown); no semantics-2 key |
+| R8-A2: semantics-1 legacy acceptance | an extra `gold_answer` on a valid numeric row is ignored; an unanswerable row with any `answer_unit` is accepted; an answerable row with `VND per share`, `days` or `year` is refused as an unknown unit; an answerable row without `gold_answer_numeric` is refused as a missing field (all as before) |
+| R8-A2: a file in which some rows carry the v2 tag and others do not | refused |
+| R8-A2: each v2 row-contract violation, numeric value, comparison mode, key, tolerance and rounding included | refused at load, before any run is read, naming the id |
+| R8-A2: v2 gold with a version-1–3 or unmanifested run; with `--allow-partial`; with a run missing a gold id | refused |
+| R8-A2: official version-4 runs scored against a subset of their gold | `scoring_scope: subset`; paired and consistency labels `exploratory` |
+| R8-A2: year exact, off-by-one, quantity answer, bool value | `correct`, `wrong_value`, `unit_mismatch`, `unit_mismatch`; no relative error |
+| R8-A2: VND per share and days, in and out of dimension | scored by the existing comparison rule; other dimensions `unit_mismatch` |
+| R8-A2: statuses `answered`, `error`, `refused`, `clarify` on AE, unanswerable and unsupported rows | AE: v1 verdicts / `not_answered`; unanswerable: `answered_unanswerable` / `abstained`; unsupported: `not_evaluable` |
+| R8-A2: scored row answered with a ticker or boolean kind | `unit_mismatch`, never `not_evaluable`; populations unchanged |
+| R8-A2: a mixed fixture | every denominator equals its §10.5 population; counts reported |
+| R8-A2: paired, bootstrap and consistency | over the frozen AE ids; equal populations; unanswerable and unsupported rows excluded; `paired_abstention` over U |
+| R8-A2: v2 file of only quantity and count rows equal to a v1 fixture | every v1 metric value equal |
+| R8-A2: the scorer's imports | the standard library and `config.settings` only |
 
 ---
 
@@ -1547,6 +1728,17 @@ Scenarios that trigger none of these must give equal behavioural fields.
     containment, and are conditional on answering. In version-4 scoring a missing annotation
     makes a metric unavailable for that question; historical runs keep today's rule (§10.5).
 18. Action, fork and recovery statistics are descriptive, not causal (§9.4).
+19. (R8-A2) Answers that are a company or ticker, a yes/no, or a compound of several values are
+    not evaluated. Such held-out items are `not_evaluable`, excluded from answer-quality
+    denominators and reported by count with each arm's status. Yes/no answers are also unsupported
+    by the runtime.
+20. (R8-A2) The scorer verifies the answer value, not the entity or period that a selection step
+    chose. A correct extreme value reached through the wrong key is scored correct.
+21. (R8-A2) Correctness of year, VND-per-share and day-count answers depends on the gold
+    conventions (fiscal-year label, basic or diluted EPS, day-count basis, balance averaging),
+    which were frozen before annotation.
+22. (R8-A2) Subset analyses (for example the evidence-dependent subset) are exploratory by
+    construction; only full-scope scoring of the frozen held-out gold is confirmatory.
 
 ---
 
@@ -1560,6 +1752,7 @@ authorization when the specification is frozen (`AGENTS.md` §5).
 | S5: relative-period phrases in the semantic YAML | **deferred**; regime R0; limitation in §6.2 | semantic configuration change, if reopened (R1 and the pins of §11.1) | — |
 | S6: validator function exporting accepted inherited values (behaviour-preserving) | approved in principle | final authorization | implementation |
 | Backward-compatible scorer extensions: version 4, guarded version check, orchestrator schema and check, bootstrap interval, initial-retrieval split, version-4 annotation availability, tests for the new systems and reason codes (§10.5) | approved in principle | final authorization; scorer change | implementation |
+| (R8-A2) Scoring semantics 2: gold schema v2, year, VND per share, days, `not_evaluable`, explicit populations, scoring scope, one confirmatory population for the paired statistics | approved in principle | final authorization (plan Task 17); scorer change | the held-out gold freeze |
 | Per-call usage sidecar for all arms | approved in principle | final authorization | implementation |
 | Manifest version 4 for all arms (§10.5) | decided in R6 (A1) | final authorization | implementation |
 | `Q_r` | configurable; initial value 1 | official value at the protocol freeze | official experiments (implementation is parametric) |

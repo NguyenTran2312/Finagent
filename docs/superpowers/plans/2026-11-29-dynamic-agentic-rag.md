@@ -50,6 +50,17 @@ the builder (§10.5 A5) and makes a missing annotation leave only its own metric
 |---|---|---|---|
 | A2 | `AdaptiveAgent.orchestration` is reset to null at `run` start (`adaptive.py:182`) and set to the question record, in `_answer`'s `finally`, only once the controller created its state (`adaptive.py:190-192, 200-206`); on a propagated exception the runner writes that snapshot, or null when none exists (`experiment.py:544-550, 567-569`). P7 named only the mapping, and Task 15 did not separate a null `orchestration` from an absent one | P7: the mapping whenever the question state was initialized (normal return or propagated exception), null only before; never null for lost, invalid or discarded state, nothing substituted. Task 15: a null `orchestration` is unavailable (initial metrics `None`, never the whole log), never zero decisions, re-asks or budget use | 13, 15 |
 
+**Revision 6 (2026-12-07, Task 17, scorer semantics 2).** The human owner authorized
+this amendment in chat on 2026-12-07, together with spec amendment R8-A2. Revision 5 (SHA-256
+`e27d643ff03d8191702aca5aade1e02effb9eb23d2a3a35a5033418dc8949fc0`) stays the historical
+baseline. Only this block, Task 17, and one row each in the intentional-changes table, the
+approval checklist, the dependency notes and the coverage map are added. Tasks 0–16 are unchanged
+and closed.
+
+| Item | Verified against | Change | Tasks |
+|---|---|---|---|
+| A3 | `GOLD_UNITS` has no year, VND per share or days (`score_experiment.py:83-93`). `answer_in_gold_unit` refuses other kinds (`:179-193`). `load_gold` checks only presence, unit and pages, and unanswerable rows skip the unit check (`:383-400`). A comparison mode is checked only when a matching answer reaches `matches` (`:163-176`, `:322-330`). `paired` counts abstention as correct over all common ids (`:773-783`, `:346`), while `answer_accuracy` and `paired_bootstrap` use answerable rows (`:649`, `:797-825`). `load_run` keeps the gold ids present (`:533`). `--allow-partial` scores the rest (`:1002-1004`). `run_label` reads run provenance only (`:598-604`). `golden_harness.scorer_case` compares parsed JSON and discards Markdown (`tests/golden_harness.py:423-439`) | scoring semantics 2, selected by gold schema v2; semantics 1 byte-identical | 17 |
+
 **Goal:** Add two opportunity-matched adaptive arms, Fixed Adaptive RAG (Python default policy) and
 Dynamic Agentic RAG E2 (LLM orchestrator over the O1 observation), on top of the unchanged Advanced
 RAG and legacy `agentic_rag`, together with the manifest v4 provenance and the backward-compatible
@@ -195,6 +206,7 @@ Every other change to an existing test assertion is a regression (`AGENTS.md` §
 | `check_comparability` (`score_experiment.py:480`) `versions.pop() == 3` | `version is not None and version >= PLANNER_MANIFEST_VERSION` | §10.5 | 14 |
 | `run_experiment.py --system` choices | `ALL_SYSTEMS` | §9.1 | 14 |
 | `ExtractionResult`, `LeafLog`, `AgentRun` | one defaulted field each (`deferred=()`, `warnings=()`, `orchestration=None`); records unchanged | S2, S3, §9.1 | 2, 5, 11 |
+| none | Task 17 changes no existing assertion, golden or output of semantics 1 | R8-A2 | 17 |
 
 ## Dependencies and rollback boundaries
 
@@ -216,6 +228,12 @@ T0 ─ T1 ─┬─ T2 ─┐
   leaves the suite red, or lets an adaptive run write a manifest without its orchestrator block.
 - **T15** extends the scorer for v4 only. Reverting it keeps v4 accepted and scored as before.
 - No task changes persisted data, schemas, indexes or the corpus.
+- **T17** follows the governance commit B that applies R8-A2 and this Revision 6, and adds scoring
+  semantics 2 for gold schema v2 only. Reverting it restores semantics 1 only. A v2 gold file with
+  a year or unsupported row is then refused by the old `load_gold` (no `gold_answer_numeric`). A v2
+  file of numeric rows only would be scored by semantics 1 without notice, so an official result
+  requires `scoring_semantics: 2` in its output and the scorer's SHA-256 in its provenance
+  (R8-A2).
 
 ---
 
@@ -1364,6 +1382,172 @@ this plan:
 
 ---
 
+### Task 17: Scoring semantics 2 for gold schema v2 (R8-A2)
+
+**Baseline [B-4].** B is the governance commit (A10). Its diff from `a18294b` is exactly the
+spec and the plan, and their SHA-256 at B equal the approved amended texts. Every Task 17 diff is
+taken against B.
+
+**Files (closed allowlist):**
+- Modify: `scripts/score_experiment.py`. The changes are limited to:
+  - `GOLD_UNITS` (unchanged), plus a new `GOLD_UNITS_V2`;
+  - `VERDICTS` (unchanged), plus a new `VERDICTS_V2`;
+  - `load_gold`, `answer_in_gold_unit`, `score_record`, `summarize`, `by_question_type`,
+    `by_review_status`, `consistency`, `paired`, `paired_bootstrap`, `paired_by_type`,
+    `markdown`, `main`;
+  - new helpers.
+- Create: `tests/test_score_gold_v2.py`, with synthetic gold rows and records built in the test,
+  and reuse (read-only import) of `tests/golden_harness.py` input builders. There are no fixture
+  files and no ViFinQA content.
+- No other file. Existing tests, goldens, fixtures and the harness are not edited. Needing any
+  other file is a stop condition.
+
+**Interfaces:**
+- `load_gold(path) -> dict[str, dict]` is unchanged in signature. A new module function
+  `gold_semantics(gold) -> Literal[1, 2]` derives the semantics from the loaded rows by the R8-A2
+  selection rule [B-1].
+  - **Semantics 1:** `load_gold` runs today's code and raises exactly what it raises today, in the
+    same order. No new check applies.
+  - **Semantics 2:** `load_gold` raises `ValueError` on mixed tags and on every v2 row-contract
+    violation, including the numeric, comparison, tolerance and rounding checks [B-3]. It names
+    the id and the rule. These checks reuse `_decimal` and the mode set of `matches`.
+- `score_record(gold, record, corpus=None, *, version=None, semantics: int = 1)`. `semantics=1`
+  runs today's code path unchanged. `semantics=2` adds:
+  - the category-precedence verdicts [B-6];
+  - the `year` and `not_evaluable` branches;
+  - `GOLD_UNITS_V2`;
+  - `relative_error=None` for year rows;
+  - row keys `answer_type`, `evaluation`, `unsupported_reason`.
+
+  `evaluation` is read from the gold row only.
+- `summarize(rows, *, version=None, semantics=1)`. Semantics 2 uses the R8-A2 populations and adds
+  `population`, `denominators` and `not_evaluable` in `verdicts`. Semantics 1 output is unchanged.
+- `confirmatory_ids(gold) -> list[str]`: the AE ids, sorted by `str`. `population_sha256(ids)`:
+  SHA-256 of `"\n".join(ids)` in UTF-8.
+- `paired(rows_a, rows_b, *, population=None)`, and likewise `paired_by_type`,
+  `paired_bootstrap(..., population=None)` and `consistency(runs, *, population=None)`.
+  - `None` keeps today's behaviour exactly.
+  - A list makes the function use exactly those ids. It raises `ValueError` when an id is missing
+    or duplicated in any run, and adds `"population": "answerable_evaluable"` and the population
+    hash to its output.
+- `paired_abstention(rows_a, rows_b, *, ids) -> dict` over the U ids: `n`, `both_abstained`,
+  `only_a_abstained`, `only_b_abstained`, `neither_abstained`. Semantics 2 only.
+- `main`: semantics 2 is detected from the gold, and there is no new CLI flag. Under semantics 2:
+  - it refuses (`parser.error`) `--allow-partial`, any run whose manifest version is not 4, and
+    any run missing a gold id;
+  - it counts `extra_record_ids` per run from the run's full id set, read again without changing
+    `load_run`;
+  - it sets `scoring_scope` [B-2]. Under `subset`, `paired_label` and every
+    `consistency_label` are `exploratory`;
+  - it writes `scoring_semantics`, `scoring_scope`, `gold.schema_version` and `gold.sha256` (the
+    SHA-256 of the gold file bytes);
+  - the Markdown shows the scope line (first), the population line, the `not_evaluable` column
+    and the abstention table, under semantics 2 only.
+- **Imports:** no new import outside the standard library. `config.settings` stays the only
+  repository import.
+
+- [ ] **Step 0: Gate and baseline.**
+  - Confirm approvals A9 and A10. Confirm that B's diff from `a18294b` is exactly the spec and
+    plan, with the approved SHA-256.
+  - Run the full suite at B under environment E and record the test count and result.
+  - Run check G for the goldens, and record the SHA-256 of `tests/fixtures/goldens/scorer/*.json`
+    as fixture integrity only.
+  - Check that `git cat-file -e a18294b:scripts/score_experiment.py` succeeds (the baseline
+    scorer for the raw-byte test).
+- [ ] **Step 1: Write the failing tests** in `tests/test_score_gold_v2.py`:
+
+```python
+# compatibility (semantics 1) [B-1, B-5]
+def test_semantics_1_raw_outputs_equal_the_a18294b_scorer(self):
+    # baseline = `git show a18294b:scripts/score_experiment.py` written to a temp dir and imported
+    # under a private module name (sys.path and sys.modules restored afterwards). Cases: the
+    # golden-harness inputs (unmanifested, v2, v3 x db, nodb), a version-4 single run, a
+    # version-4 two-system paired run with bootstrap, and a v1-tagged gold. Both scorers run
+    # main() on the same input paths with separate out-dirs. Assert equal raw bytes of
+    # summary.json, scores.jsonl and captured stdout. Missing git or commit -> the test fails
+    # (no skip).
+def test_semantics_1_legacy_acceptance_and_refusal_are_unchanged(self):
+    # extra gold_answer on a valid numeric row: accepted, ignored; unanswerable row with
+    # answer_unit "days": accepted; answerable "VND per share"/"days"/"year": refused as an
+    # unknown unit; answerable row without gold_answer_numeric: refused as missing; an unknown
+    # schema_version value without the v2 tag: semantics 1. Same messages as the baseline
+    # scorer.
+def test_semantics_1_paired_and_bootstrap_unchanged_without_population(self):
+def test_v2_numeric_only_file_matches_v1_metrics(self):                   # every v1 metric value equal
+# selection and v2 validation (load time, no run read) [B-3]
+def test_partly_tagged_file_is_refused_as_mixed(self):
+def test_v2_answerable_must_be_strict_bool(self):                         # missing, 1, "true"
+def test_v2_evaluation_required_and_closed(self):
+def test_unsupported_requires_known_reason_answer_text_and_answerable(self):
+def test_unsupported_and_unanswerable_rows_carry_no_answer_fields(self):
+def test_scored_row_answer_type_must_match_its_fields(self):
+def test_v2_gold_number_must_be_finite_decimal(self):                     # "NaN", "Infinity", "", true, "1,5"
+def test_v2_count_gold_must_be_non_negative_integer(self):                # "2.5", "-1"
+def test_v2_comparison_mode_keys_tolerances_and_rounding(self):           # unknown mode, extra/missing key, negative, non-finite, bool, rounding "half_up"
+def test_v2_invalid_gold_fails_before_any_run_is_read(self):              # refused record cannot hide it
+def test_year_gold_must_be_json_integer_in_range_without_comparison(self):  # 2023.0, "2023", true, 1899, 2101, extra key
+def test_unit_aliases_are_refused(self):                                  # "VND/share", "đồng/cổ phiếu", "day"
+def test_v2_gold_refuses_non_v4_and_unmanifested_runs(self):
+def test_v2_gold_refuses_allow_partial_and_missing_records(self):
+# scope [B-2]
+def test_full_scope_requires_equal_id_sets(self):
+def test_official_runs_against_subset_gold_are_labelled_exploratory(self):
+def test_extra_record_ids_are_counted_not_scored(self):
+# verdicts [B-6]
+def test_status_by_gold_category_matrix(self):                            # answered/error/refused/clarify x AE/U/N
+def test_year_exact_match_is_correct(self):
+def test_year_off_by_one_is_wrong_value(self):
+def test_year_answered_as_quantity_is_unit_mismatch(self):
+def test_year_bool_value_is_unit_mismatch(self):
+def test_year_has_no_relative_error_and_leaves_numerical_accuracy(self):
+def test_vnd_per_share_scored_in_money_per_share_at_scale_one(self):
+def test_vnd_per_share_answered_as_money_is_unit_mismatch(self):
+def test_days_scored_with_the_gold_comparison_rule(self):
+def test_days_answered_as_ratio_is_unit_mismatch(self):
+def test_scored_row_answered_with_ticker_or_boolean_is_unit_mismatch(self):
+def test_system_answers_never_change_populations(self):                    # same gold, varied records -> identical population block
+# populations and denominators (hand-computed mixed fixture: 2 quantity, 1 count, 2 year,
+# 1 unsupported, 2 unanswerable)
+def test_every_quality_metric_uses_its_r8a2_population(self):
+def test_population_counts_hash_and_denominators_are_reported(self):
+def test_by_question_type_and_review_status_use_semantics_2(self):
+# paired statistics
+def test_mcnemar_bootstrap_and_consistency_share_the_frozen_population(self):
+def test_paired_refuses_a_population_id_missing_from_a_run(self):
+def test_paired_abstention_counts_over_unanswerable_ids(self):
+def test_unsupported_rows_never_reach_int_or_mcnemar(self):               # no TypeError
+# outputs and environment
+def test_semantics_2_summary_keys_and_gold_sha256(self):
+def test_markdown_adds_scope_and_columns_under_semantics_2_only(self):
+def test_scorer_imports_only_stdlib_and_config_settings(self):            # ast over the scorer file
+```
+
+- [ ] **Step 2: Run** `-m unittest tests.test_score_gold_v2`. Expected: the new tests FAIL for
+  the stated reasons, except the semantics-1 compatibility tests, which PASS against the unchanged
+  scorer. `tests.test_score_experiment` and `tests.test_regression_goldens` PASS.
+- [ ] **Step 3: Implement.**
+  - Semantics is an explicit parameter passed from `main`, never global state.
+  - Semantics-1 code paths are left textually unchanged wherever a new branch can be added beside
+    them.
+- [ ] **Step 4: Run** the focused tests, then `tests.test_score_experiment`,
+  `tests.test_manifest_v4`, `tests.test_regression_goldens` with check G, and the full suite
+  under environment E. Then run `-m compileall -q src config` and `git diff --check`. Expected:
+  PASS, with the Step 0 test count plus the new tests only.
+- [ ] **Step 5: Compatibility evidence [B-4].**
+  - `git diff --name-only B` lists exactly the two allowlisted files.
+  - `git diff B -- src config docker Dockerfile requirements.lock tests/fixtures tests/golden_harness.py`
+    is empty.
+  - The raw-byte test passed, and the scorer goldens' SHA-256 equal Step 0.
+- [ ] **Step 6: Optional real-data check (separate approval, not part of acceptance).** Inside
+  `finagent:a18294b`, score one existing Gold100 run set with the image's scorer and with the
+  Task 17 scorer mounted read-only. Compare the SHA-256 of `summary.json` and `scores.jsonl` only;
+  no content is displayed. Expected: equal.
+- [ ] **Step 7: Independent review** (`AGENTS.md` §8) of the diff against R8-A2 and this task.
+- [ ] **Step 8: Commit** (only with authorization A11):
+  `feat(scorer): gold schema v2 scoring semantics (R8-A2)`. This commit is S.
+
+---
+
 ## Approval checklist
 
 Each item needs explicit human authorization in chat (`AGENTS.md` §5). None is granted by this
@@ -1380,6 +1564,9 @@ plan.
 | A7 | P2a: new variable `FINAGENT_ORCHESTRATOR_MAX_REPLANS` for the configurable `Q_r` | approve (the planner-settings pattern) | Task 9 |
 | A8 | Live checks of Task 16 (GPU smoke; paid smoke) | separate approval each | after Task 16 |
 | — | Holdout selection, sample size, repeated runs, official configuration (`Q_r`, model, seeds, bootstrap seed and resamples, question set), paid workloads | pending, outside this plan | official experiments |
+| A9 | Revision 6 (Task 17) with spec amendment R8-A2 | approve after independent review | Task 17 |
+| A10 | Governance commit B: exactly the approved R8-A2 and Revision 6 text, the spec and plan only | separate authorization | Task 17 Step 0 |
+| A11 | A Task 17 commit S on `feat/dynamic-agentic-rag` | separate authorization after review; S is required for official mounted scoring | Task 17 Step 8 |
 
 ## Spec coverage map
 
@@ -1421,3 +1608,5 @@ plan.
 | §12 limitations | reported, no code |
 | §13 open items | gated outside this plan |
 | §14 left to the builder | Plan calls P1–P17 |
+| §10.5 R8-A2 semantics 2, §11.9 R8-A2 rows | 17 |
+| §12 items 19–22 | reported, no code |
