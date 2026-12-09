@@ -2,7 +2,7 @@
 
 A ``valid`` result only means the plan passed the code checks below: strict schema and
 limits, explicit question constraints (registry tickers, years from refine_question,
-catalog metrics, scope, period, unit, operation and document-type keywords), ticker/year
+semantic-layer metrics and scopes, period, unit, operation and document-type keywords), ticker/year
 pairs when the question layout makes them verifiable, and history provenance (a follow-up
 may not leave null a ticker/year that a retained history question states). It is not proof of
 semantic correctness, so semantic_status stays "not_run". The phrase lists are small on
@@ -22,8 +22,9 @@ from config.settings import ParaphraseSettings
 from src.main.refine_questions import refine_question
 from src.preprocess.cleaner import clean_text, fold_text
 from src.query_paraphrase.entities import EntityRegistry
-from src.query_paraphrase.metric_catalog import METRIC_CATALOG, find_metrics
 from src.query_paraphrase.schemas import ParaphraseResult, QATurn, QueryPlan, ValidationIssue
+from src.semantic import SemanticLayer, default_layer
+from src.semantic.dimensions import date_labels, mask_dates
 
 INVALID, CLARIFY = "invalid", "needs_clarification"
 _FIELDS = ("ticker", "year", "metric", "scope", "period", "unit")
@@ -34,17 +35,11 @@ def _compile(pairs):
     return tuple((label, re.compile(pattern)) for label, pattern in pairs)
 
 
-# Folded text with catalog metric phrases removed first, so the metric
-# "LNST thuộc cổ đông công ty mẹ" never implies the separate report scope.
-_METRIC_PHRASES = re.compile(r"\b(?:" + "|".join(re.escape(alias) for alias in sorted(
-    {fold_text(a) for m in METRIC_CATALOG.values() for a in m.aliases}, key=len, reverse=True))
-    + r")\b")
-_SCOPES = _compile((("consolidated", r"\bhop nhat\b"),
-                    ("separate", r"\b(?:rieng le|bao cao rieng|cong ty me)\b")))
 # Folded text. Labels are compared as sets; no equivalence (e.g. 6 tháng = H1) is inferred.
 _PERIODS = _compile((("q1", r"\b(?:quy (?:1|i)|q1)\b"), ("q2", r"\b(?:quy (?:2|ii)|q2)\b"),
                      ("q3", r"\b(?:quy (?:3|iii)|q3)\b"), ("q4", r"\b(?:quy (?:4|iv)|q4)\b"),
-                     ("h1", r"\bh1\b"), ("h2", r"\bh2\b"), ("6m", r"\b6 thang\b"),
+                     ("h1", r"\b(?:h1|nua (?:dau nam|nam dau))\b"),
+                     ("h2", r"\b(?:h2|nua (?:cuoi nam|nam cuoi))\b"), ("6m", r"\b6 thang\b"),
                      ("9m", r"\b9 thang\b"), ("half_year", r"\bban nien\b"),
                      ("cumulative", r"\bluy ke\b")))
 
@@ -211,35 +206,70 @@ def _ticker_words(text: str, registry: EntityRegistry) -> set[str]:
             if word != word.upper() and registry.company_name(word.upper())}
 
 
-def _facts(text: str, registry: EntityRegistry) -> dict[str, set]:
+def _scopes(text: str, semantic: SemanticLayer) -> set[str]:
+    """Explicit scope terms (metric phrases masked) plus scopes implied by scoped aliases (F2)."""
+    return semantic.find_scopes(text) | {m.implied_scope for m in semantic.metric_mentions(text)
+                                         if m.implied_scope}
+
+
+def _facts(text: str, registry: EntityRegistry, semantic: SemanticLayer) -> dict[str, set]:
     """Constraints recognized in text. "ticker" forces; "ticker_support" only supports."""
     folded = fold_text(text)
     return {"ticker": registry.find_mentions(_mask_weak_tickers(text, registry)),
             "ticker_support": registry.find_mentions(text),
             "year": set(refine_question(text, set(), default_scope=None)["years"]),
-            "metric": find_metrics(text),
-            "scope": _labels(_METRIC_PHRASES.sub(" ", folded), _SCOPES),
-            "period": _labels(folded, _PERIODS), "unit": _labels(_norm(text), _UNITS)}
+            "metric": semantic.find_metrics(text),
+            "scope": _scopes(text, semantic),
+            # Dates are masked first: "ngày 6 tháng 9" is no 6-month period.
+            "period": _labels(fold_text(mask_dates(text)), _PERIODS) | date_labels(text),
+            "unit": _labels(_norm(text), _UNITS)}
 
 
-def _unknown_entities(text: str, registry: EntityRegistry) -> set[str]:
+def _unknown_entities(text: str, registry: EntityRegistry, semantic: SemanticLayer) -> set[str]:
+    """Ticker-like words that name no company; a candidate that is a whole metric term ("CFO")
+    is no entity (F4), a word inside a term ("VON" of "vốn chủ sở hữu") still is."""
     names = {word for ticker in registry.find_mentions(text)
              for word in re.findall(r"[A-Z0-9]+", registry.company_name(ticker))}
     return {candidate for candidate in registry.unknown_ticker_candidates(text)
-            if candidate not in names and not registry.resolve(candidate)}
+            if candidate not in names and not registry.resolve(candidate)
+            and not semantic.is_metric_term(candidate)}
 
 
-def _bare_follow_up(question: str, registry: EntityRegistry) -> bool:
+def _bare_follow_up(question: str, registry: EntityRegistry, semantic: SemanticLayer) -> bool:
     """True when nothing remains besides recognized constraints, markers and filler words."""
     text = _norm(_mask_weak_tickers(question, registry))
     for pattern in (_FOLLOW_UP, *(pattern for _, pattern in _UNITS)):
         text = pattern.sub(" ", text)
-    folded = fold_text(text)  # folding is stable, so spans index this string
+
+    def connector(match):  # "ngày" only when a recognized date span starts right after it
+        return " " if mask_dates(text[match.end():])[:1] == " " else match.group()
+    text = re.sub(r"(?<!\w)ng[àa]y\s+(?=\d)", connector, text)
+    # Dates are masked before folding, which removes their separators. A masked span is one
+    # space and folding is stable, so the spans below index this string.
+    folded = fold_text(mask_dates(text))
     for start, end, _ in reversed(registry.mention_spans(folded)):
         folded = folded[:start] + " " + folded[end:]
-    for pattern in (_METRIC_PHRASES, _YEAR, *(p for _, p in _SCOPES + _PERIODS)):
+    scopes = [re.compile(_words(re.escape(term)))
+              for terms in semantic.scope_terms().values() for term in terms]
+    for pattern in (semantic.metric_phrase_pattern(), _YEAR, *scopes,
+                    *(p for _, p in _PERIODS)):
         folded = pattern.sub(" ", folded)
+    folded = semantic.mask_annual(folded)  # "cả năm" states a period; it is no metric word
     return not set(folded.split()) - _FILLER
+
+
+def _mask_periods(text: str) -> str:
+    """Folded RAW text with dates and _PERIODS matches blanked, so "nửa cuối năm" is not
+    "cuối năm". Dates are masked before folding, which removes their separators."""
+    folded = fold_text(mask_dates(text))
+    for _, pattern in _PERIODS:
+        folded = pattern.sub(" ", folded)
+    return folded
+
+
+def _states_period(question: str, facts, semantic: SemanticLayer) -> bool:
+    """The current question states a period: a period fact or an explicit full year."""
+    return bool(facts["period"]) or semantic.states_annual(_mask_periods(question))
 
 
 def _values(sq) -> dict[str, set]:
@@ -248,7 +278,8 @@ def _values(sq) -> dict[str, set]:
             "year": {sq.year} if sq.year is not None else set(),
             "metric": {sq.metric} if sq.metric else set(),
             "scope": {sq.scope} if sq.scope else set(),
-            "period": _labels(fold_text(sq.period), _PERIODS) if sq.period else set(),
+            "period": (_labels(fold_text(mask_dates(sq.period)), _PERIODS)
+                       | date_labels(sq.period) if sq.period else set()),
             "unit": _labels(_norm(sq.unit), _UNITS) if sq.unit else set()}
 
 
@@ -308,10 +339,10 @@ def _structure_issues(plan: QueryPlan, question: str, settings: ParaphraseSettin
     return issues
 
 
-def _input_issues(question: str, facts, registry: EntityRegistry):
+def _input_issues(question: str, facts, registry: EntityRegistry, semantic: SemanticLayer):
     """Question-side blockers: unknown/ambiguous entities and unverifiable bindings."""
     issues = [_issue(CLARIFY, "unknown_entity", f"{c!r} is not a known ticker or company")
-              for c in sorted(_unknown_entities(question, registry))]
+              for c in sorted(_unknown_entities(question, registry, semantic))]
     masked = _mask_weak_tickers(question, registry)
     spans = registry.mention_spans(masked)
     issues += [_issue(CLARIFY, "ambiguous_entity", "a mention matches several companies: "
@@ -326,10 +357,10 @@ def _input_issues(question: str, facts, registry: EntityRegistry):
     return pairs, []
 
 
-def _subquery_issues(plan, question, facts, history, registry):
+def _subquery_issues(plan, question, facts, history, registry, semantic, *, states_period):
     follow_up = bool(_FOLLOW_UP.search(_norm(question)))
     metric_reference = follow_up and (bool(_METRIC_REFERENCE.search(_norm(question)))
-                                      or _bare_follow_up(question, registry))
+                                      or _bare_follow_up(question, registry, semantic))
     turn_facts, inherited, issues = {}, {}, []
     resolving = {"ticker", "company_name", "metric"}
     if follow_up and not facts["ticker"] and not facts["metric"] and not any(
@@ -339,7 +370,7 @@ def _subquery_issues(plan, question, facts, history, registry):
     stated_before = {"ticker": set(), "year": set()}
     if follow_up:
         for index in history:
-            turn_facts[index] = _facts(history[index].question, registry)
+            turn_facts[index] = _facts(history[index].question, registry, semantic)
             for key in stated_before:
                 stated_before[key] |= turn_facts[index][key]
     for sq in plan.subqueries:
@@ -362,7 +393,7 @@ def _subquery_issues(plan, question, facts, history, registry):
             elif index not in history:
                 add(INVALID, "context_ref_out_of_window", f"{field} refers to turn {index} "
                     "outside the retained history")
-            elif facts[key]:
+            elif facts[key] or (key == "period" and states_period):
                 add(INVALID, "context_overrides_question",
                     f"{field} is stated in the current question")
             elif not present[field]:
@@ -372,7 +403,7 @@ def _subquery_issues(plan, question, facts, history, registry):
                     "metric; a metric is inherited only after 'chỉ tiêu đó/này'")
             else:
                 if index not in turn_facts:
-                    turn_facts[index] = _facts(history[index].question, registry)
+                    turn_facts[index] = _facts(history[index].question, registry, semantic)
                 sources[field] = index
                 continue
             values.pop(key, None)  # rejected reference: do not also judge the value
@@ -405,14 +436,16 @@ def _subquery_issues(plan, question, facts, history, registry):
             elif "company_name" in sources:
                 supported("company_name", {sq.ticker}, sq.company_name)
         if "metric" in values and sq.metric is not None:
-            if sq.metric not in METRIC_CATALOG:
-                add(INVALID, "unknown_metric", f"{sq.metric!r} is not a catalog metric ID")
+            if sq.metric not in semantic.metric_ids():
+                add(INVALID, "unknown_metric",
+                    f"{sq.metric!r} is not a semantic layer metric ID")
             else:
                 supported("metric", {sq.metric}, sq.metric)
-            if sq.metric_text and find_metrics(sq.metric_text) not in (set(), {sq.metric}):
+            named = semantic.find_metrics(sq.metric_text) if sq.metric_text else set()
+            if named not in (set(), {sq.metric}):
                 add(INVALID, "metric_mismatch", "metric_text names a different catalog metric")
         elif "metric" in values and sq.metric_text is not None:
-            if find_metrics(sq.metric_text):
+            if semantic.find_metrics(sq.metric_text):
                 add(INVALID, "metric_not_normalized", "catalog metric left in metric_text only")
             else:
                 supported("metric_text", set(), sq.metric_text)
@@ -422,12 +455,12 @@ def _subquery_issues(plan, question, facts, history, registry):
         for field in ("ticker", "year", "metric", "scope", "period"):
             if field in values and not present[field] and facts[field]:
                 add(INVALID, f"missing_{field}", f"{field} stated in the question is null")
-        issues += _search_text_issues(sq, registry)
+        issues += _search_text_issues(sq, registry, semantic)
 
     for (key, index), taken in inherited.items():
         for j in history:
             if j > index and j not in turn_facts:
-                turn_facts[j] = _facts(history[j].question, registry)
+                turn_facts[j] = _facts(history[j].question, registry, semantic)
         later = set().union(*(turn_facts[j][key] for j in history if j > index))
         stated = turn_facts[index][key]
         if (len(stated) > 1 and not stated <= taken) or later - taken:
@@ -436,15 +469,53 @@ def _subquery_issues(plan, question, facts, history, registry):
     return issues
 
 
-def _search_text_issues(sq, registry):
+def _period_context_issues(plan, question, facts, history, registry, semantic, *,
+                           states_period):
+    """A follow-up that states no period keeps the periods of the turns it references through
+    any context field (spec 5.5 R2). A period with no recognized label ("năm 2023") keeps
+    nothing; a period ref with a null period is left to context_ref_unused."""
+    if not _FOLLOW_UP.search(_norm(question)) or states_period:
+        return []
+    periods = {t: _facts(history[t].question, registry, semantic)["period"] for t in history}
+    refs = {sq.id: set(sq.context_refs.values()) & history.keys() for sq in plan.subqueries}
+    with_period = {sq.id: {t for t in refs[sq.id] if periods[t]} for sq in plan.subqueries}
+    issues = []
+    if not any(refs.values()) and any(periods.values()):
+        issues.append(_issue(CLARIFY, "unresolved_period_context", "follow-up states no period "
+                             "and references no turn, but the history states one"))
+    for sq in plan.subqueries:
+        if not with_period[sq.id]:
+            continue
+        source = sq.context_refs.get("period")
+        inherited = periods.get(source, set())  # a turn outside the window has no period
+        if source is None:
+            issues.append(_issue(CLARIFY, "unresolved_period_context", "a referenced turn "
+                                 "states a period that is neither stated nor inherited", sq.id))
+        elif sq.period is not None and any(periods[t] != inherited
+                                           for t in with_period[sq.id]):
+            issues.append(_issue(CLARIFY, "unresolved_period_context", f"period inherited from "
+                                 f"turn {source} differs from a referenced turn's period", sq.id))
+    for t in sorted(set().union(*with_period.values())):
+        carriers = [sq for sq in plan.subqueries
+                    if t in with_period[sq.id] and sq.period is not None
+                    and sq.context_refs.get("period") is not None
+                    and periods.get(sq.context_refs["period"], set()) == periods[t]]
+        kept = set().union(*(_values(sq)["period"] for sq in carriers))
+        if carriers and periods[t] - kept:
+            issues.append(_issue(CLARIFY, "unresolved_period_context", f"period of turn {t} "
+                                 f"is not fully kept: {sorted(periods[t] - kept)}"))
+    return issues
+
+
+def _search_text_issues(sq, registry, semantic):
     """Subquery question/search text must not name constraints its metadata lacks."""
     own = _values(sq)
     issues = []
     for name in ("question", "search_query"):
         text = getattr(sq, name)
-        found = _facts(text, registry)
+        found = _facts(text, registry, semantic)
         extra = [f for f in ("ticker", "year", "metric", "scope", "period") if found[f] - own[f]]
-        if _unknown_entities(text, registry):
+        if _unknown_entities(text, registry, semantic):
             extra.append("unknown entity")
         if extra:
             issues.append(_issue(INVALID, "search_text_conflict", f"{name} mentions "
@@ -466,6 +537,53 @@ def _coverage_issues(plan: QueryPlan, facts, pairs):
         if got != pairs:
             issues.append(_issue(INVALID, "pairing_mismatch", "ticker/year pairs "
                                  f"{sorted(got, key=str)} differ from {sorted(pairs, key=str)}"))
+    return issues
+
+
+def _implied_scope(sq, question: str, semantic: SemanticLayer) -> tuple[bool, str | None]:
+    """(bound, S): the scope implied by the subquery's metric term.
+
+    S comes from the first source that gives one: the first mention in metric_text; else the
+    mentions of sq.metric in sq.question; else those in the question, each only when there is
+    at least one and all carry the same implied scope. A metric id mentioned with different
+    implied scopes never binds by id alone (unbound: no scope_alias_conflict).
+    """
+    if sq.metric_text:
+        mentions = semantic.metric_mentions(sq.metric_text)
+        if mentions:
+            return True, mentions[0].implied_scope
+    if sq.metric is not None:
+        for text in (sq.question, question):
+            implied = {m.implied_scope for m in semantic.metric_mentions(text)
+                       if m.node_id == sq.metric}
+            if len(implied) == 1:
+                return True, implied.pop()
+    return False, None
+
+
+def _scope_conflict_issues(plan: QueryPlan, question: str, semantic: SemanticLayer):
+    """Scoped-alias conflicts (spec 5.5 R1). A null scope is left to coverage (missing_scope).
+
+    - INVALID scope_alias_conflict: a subquery scope differs from the scope S its bound metric
+      term implies.
+    - CLARIFY conflicting_scope: the question has exactly one metric mention, it implies S and
+      the question also states an explicit scope term other than S.
+    """
+    issues = []
+    for sq in plan.subqueries:
+        bound, implied = _implied_scope(sq, question, semantic)
+        if sq.scope is not None and bound and implied is not None and sq.scope != implied:
+            issues.append(_issue(INVALID, "scope_alias_conflict", f"scope {sq.scope!r} "
+                                 f"contradicts the scope {implied!r} its metric term implies",
+                                 sq.id))
+    mentions = semantic.metric_mentions(question)
+    if len(mentions) == 1 and mentions[0].implied_scope is not None:
+        implied = mentions[0].implied_scope
+        explicit = semantic.find_scopes(question) - {implied}
+        if explicit:
+            issues.append(_issue(CLARIFY, "conflicting_scope", "the metric term implies scope "
+                                 f"{implied!r} but the question also states "
+                                 f"{', '.join(sorted(explicit))}"))
     return issues
 
 
@@ -511,12 +629,16 @@ def _operation_issues(plan: QueryPlan, question: str, facts):
 
 
 def validate_plan(raw, question: str, qa_history: list[QATurn] | None = None, *,
-                  registry: EntityRegistry, settings: ParaphraseSettings) -> ParaphraseResult:
+                  registry: EntityRegistry, settings: ParaphraseSettings,
+                  semantic: SemanticLayer | None = None) -> ParaphraseResult:
     """Gate a raw LLM plan; only a ``valid`` result carries a plan that may reach retrieval.
 
     Caller errors (question/history) raise ValueError. Bad model output is ``invalid``;
-    unknown/ambiguous entities, bindings or context are ``needs_clarification``.
+    unknown/ambiguous entities, bindings, context or a self-contradictory scope are
+    ``needs_clarification``. ``semantic`` supplies metric ids, metric terms and scopes; None
+    means the process-cached default layer. Entities still come from ``registry``.
     """
+    semantic = semantic if semantic is not None else default_layer()
     _check_text(question, "question", settings.max_input_chars)
     history = dict(prepare_history(qa_history, settings))
     plan, issues = _parse(raw)
@@ -525,11 +647,19 @@ def validate_plan(raw, question: str, qa_history: list[QATurn] | None = None, *,
     plan = _fill_tickers(plan, registry)
     if issues := _structure_issues(plan, question, settings):
         return _result(issues)
-    facts = _facts(question, registry)
-    pairs, issues = _input_issues(question, facts, registry)
+    facts = _facts(question, registry, semantic)
+    pairs, issues = _input_issues(question, facts, registry, semantic)
     if issues:
         return _result(issues)
-    issues = (_subquery_issues(plan, question, facts, history, registry)
+    scope_issues = _scope_conflict_issues(plan, question, semantic)
+    if blockers := [issue for issue in scope_issues if issue[0] == CLARIFY]:
+        return _result(blockers)  # the question contradicts itself; no plan can resolve it
+    states_period = _states_period(question, facts, semantic)
+    issues = (_subquery_issues(plan, question, facts, history, registry, semantic,
+                               states_period=states_period)
+              + _period_context_issues(plan, question, facts, history, registry, semantic,
+                                       states_period=states_period)
+              + scope_issues
               + _coverage_issues(plan, facts, pairs) + _operation_issues(plan, question, facts)
               + _mention_issues(plan, question, registry) + _document_type_issues(plan, question))
     return _result(issues, plan)

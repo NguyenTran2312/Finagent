@@ -10,11 +10,11 @@ from pydantic import ValidationError
 from config.settings import ParaphraseSettings, load_paraphrase_settings
 from src.preprocess.cleaner import fold_text
 from src.query_paraphrase.entities import EntityRegistry
-from src.query_paraphrase.metric_catalog import find_metrics, normalize_metric
 from src.query_paraphrase.schemas import (
     ParaphraseResult, QATurn, QueryPlan, QueryRelationship, SemanticReview,
     Subquery, ValidationIssue,
 )
+from src.semantic import default_layer
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -154,28 +154,36 @@ class SettingsTests(unittest.TestCase):
                 ParaphraseSettings(**override)
 
 
-class MetricCatalogTests(unittest.TestCase):
+class SemanticFindMetricsTests(unittest.TestCase):
+    def setUp(self):
+        self.layer = default_layer()
+
     def test_metric_aliases_preserve_accounting_distinctions(self):
         cases = {"LNST": "profit_after_tax", "lntt": "profit_before_tax",
-                 "doanh thu": "revenue", "DOANH THU THUẦN": "net_revenue",
-                 "lợi nhuận sau thuế hợp nhất": "consolidated_profit_after_tax",
+                 "doanh thu": "net_revenue", "DOANH THU THUẦN": "net_revenue",
+                 "lợi nhuận sau thuế hợp nhất": "profit_after_tax",
                  "LNST thuộc cổ đông công ty mẹ": "profit_after_tax_parent_share"}
         for text, expected in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(normalize_metric(text), expected)
+                self.assertEqual(self.layer.find_metrics(text), {expected})
+        mentions = self.layer.metric_mentions("lợi nhuận sau thuế hợp nhất")
+        self.assertEqual(mentions[0].implied_scope, "consolidated")
 
     def test_longest_metric_suppresses_contained_generic_alias(self):
-        self.assertEqual(find_metrics("Doanh thu thuần và lợi nhuận sau thuế hợp nhất VJC"),
-                         {"net_revenue", "consolidated_profit_after_tax"})
-        self.assertEqual(find_metrics("LNST thuộc cổ đông công ty mẹ và LNTT"),
+        text = "Doanh thu thuần và lợi nhuận sau thuế hợp nhất VJC"
+        self.assertEqual(self.layer.find_metrics(text), {"net_revenue", "profit_after_tax"})
+        scopes = {m.node_id: m.implied_scope for m in self.layer.metric_mentions(text)}
+        self.assertEqual(scopes["profit_after_tax"], "consolidated")
+        self.assertEqual(self.layer.find_metrics("LNST thuộc cổ đông công ty mẹ và LNTT"),
                          {"profit_after_tax_parent_share", "profit_before_tax"})
-        self.assertEqual(find_metrics("doanh thu thuần và doanh thu"),
-                         {"net_revenue", "revenue"})
+        # I6: both terms now map to one id (F1).
+        self.assertEqual(self.layer.find_metrics("doanh thu thuần và doanh thu"),
+                         {"net_revenue"})
 
-    def test_unknown_and_multiple_metrics_do_not_normalize_to_one(self):
-        self.assertIsNone(normalize_metric("vốn lưu động ròng"))
-        self.assertIsNone(normalize_metric("doanh thu và LNST"))
-        self.assertEqual(find_metrics("ALNST không phải tên chỉ tiêu"), set())
+    def test_unknown_and_multiple_metrics_do_not_resolve_to_one(self):
+        self.assertEqual(len(self.layer.find_metrics("vốn lưu động ròng")), 0)
+        self.assertEqual(len(self.layer.find_metrics("doanh thu và LNST")), 2)
+        self.assertEqual(self.layer.find_metrics("ALNST không phải tên chỉ tiêu"), set())
 
 
 class EntityRegistryTests(unittest.TestCase):

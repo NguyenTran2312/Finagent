@@ -29,21 +29,38 @@ operands or evidence groups, all table evidence, one document), ``cross_document
 Runs: each file holds one system's records of one manifest, without duplicate ids, whose
 questions equal the gold questions; it must cover every gold id unless ``--allow-partial``.
 Several runs of the same system give the consistency metrics; the first run of each of two
-systems gives the paired comparison (exact McNemar test). Outputs (with --out-dir):
+systems gives the paired comparison (exact McNemar test). A manifest sidecar must be of a
+supported version (1–3); version 3 records the planner settings, which must meet the runner's
+contract (``config.settings.recorded_paraphrase_settings``: exactly its fields, exact types, within
+bounds), and the run's system, model and config. Every record's ``system``, ``model`` and ``config``
+must equal its manifest's (as canonical JSON, so ``False`` is not 0), required in version 3 and
+checked when recorded in versions 1–2. Two or more runs (a controlled
+comparison) must share one manifest version; version-3 runs must have identical planner settings;
+runs without planner provenance (versions 1–2, or no sidecar) compare only as exploratory runs,
+never official ones. A single historical run is scored as before. Outputs (with --out-dir):
 ``scores.jsonl`` (one row per question and run) and ``summary.json``; Markdown is printed.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sqlite3
 import statistics
 import sys
 from collections import Counter
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Literal
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from config.settings import recorded_paraphrase_settings  # noqa: E402  the runner's planner contract
 
 # gold answer_unit -> (kind, dimension, scale): value in the gold unit = base value / scale.
 # Ratios: the system stores 21.34 % (and 21.34 percentage points) as the ratio 0.2134.
@@ -270,6 +287,7 @@ def score_record(gold: dict, record: dict, corpus: Corpus | None = None) -> dict
         "retrieval_calls": telemetry.get("retrieval_calls"),
         "total_tokens": tokens.get("total") if tokens.get("complete") else None,
         "cost_usd": tokens.get("estimated_cost_usd"),
+        "tokens_by_stage": telemetry.get("tokens_by_stage"),
     }
 
 
@@ -308,8 +326,100 @@ def load_gold(path: Path) -> dict[str, dict]:
     return gold
 
 
-def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict]]:
-    """``(system, {id: record})`` for the gold ids the run contains."""
+NOT_RECORDED = "semantic identity not recorded"
+# Manifest versions written by run_experiment.py. Version 3 is the first that records the planner
+# settings (``paraphrase``); runs of versions 1 and 2 are historical.
+SUPPORTED_MANIFEST_VERSIONS = (1, 2, 3)
+PLANNER_MANIFEST_VERSION = 3
+
+
+@dataclass(frozen=True)
+class RunIdentity:
+    path: Path
+    fingerprint: str | None
+    official: bool
+    commit: str | None
+    manifest_version: int | None = None  # None: the run has no manifest sidecar
+    paraphrase: dict | None = field(default=None, hash=False)  # planner settings (version 3)
+
+
+def _canonical(value) -> str:
+    """Canonical JSON (src/agent/experiment.py): what ids hash and recorded values compare as;
+    Python equality would take ``True`` for 1 and ``0.0`` for 0."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _manifest_id(manifest) -> str:
+    """The runner's ``manifest_id`` formula (src/agent/experiment.py), kept here so the scorer
+    does not import the agent."""
+    return hashlib.sha256(_canonical(manifest).encode("utf-8")).hexdigest()
+
+
+def _manifest_identity(manifest: dict) -> dict:
+    """The record fields the manifest vouches for (``system``, ``model``, ``config``), as far as
+    it records them."""
+    identity = {name: manifest[name] for name in ("system", "config") if name in manifest}
+    llm = manifest.get("llm")
+    if isinstance(llm, dict) and "model" in llm:
+        identity["model"] = llm["model"]
+    return identity
+
+
+def _sidecar(path: Path, records: list[dict], record_manifest_id,
+             fingerprint: str | None) -> tuple[bool, str | None, int | None, dict | None]:
+    """``(official, commit, manifest_version, planner settings)`` from the run's manifest sidecar;
+    ``(False, None, None, None)`` when there is none.
+
+    The sidecar must be the manifest of these records (same manifest id, same semantic fingerprint),
+    of a supported version; a version-3 manifest must record valid planner settings and the run's
+    system, model and config; and no record may contradict the system, model or config its manifest
+    records. Otherwise the run is refused, never downgraded.
+    """
+    sidecar = path.with_name(path.name + ".manifest.json")
+    if not sidecar.is_file():
+        return False, None, None, None
+    try:
+        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+        computed = _manifest_id(manifest)
+        recorded = (manifest.get("semantic") or {}).get("fingerprint")
+        code = manifest.get("code") or {}
+        official, commit = code.get("official") is True, code.get("commit")
+        version, planner = manifest.get("manifest_version"), manifest.get("paraphrase")
+    except (OSError, ValueError, AttributeError):
+        raise ValueError(f"{sidecar}: unreadable manifest") from None
+    if type(version) is not int or version not in SUPPORTED_MANIFEST_VERSIONS:
+        raise SystemExit(f"{sidecar}: unsupported manifest version {version!r} "
+                         f"(supported: {', '.join(map(str, SUPPORTED_MANIFEST_VERSIONS))})")
+    if version >= PLANNER_MANIFEST_VERSION:
+        try:
+            planner = recorded_paraphrase_settings(planner).model_dump()
+        except ValueError as error:
+            raise SystemExit(f"{sidecar}: a version-{version} manifest must record valid planner settings "
+                             f"('paraphrase'): {error}") from None
+    else:
+        planner = None  # historical versions did not record them
+    if computed != record_manifest_id:
+        raise SystemExit(f"{sidecar}: manifest id {computed} differs from the records' manifest id "
+                         f"{record_manifest_id}")
+    if recorded != fingerprint:
+        raise SystemExit(f"{sidecar}: semantic fingerprint {recorded} differs from the records' "
+                         f"fingerprint {fingerprint}")
+    identity = _manifest_identity(manifest)
+    if version >= PLANNER_MANIFEST_VERSION:
+        missing = [name for name in ("system", "model", "config") if name not in identity]
+        if missing:
+            raise SystemExit(f"{sidecar}: a version-{version} manifest must record the run's "
+                             f"{', '.join(missing)}")
+    for record in records:
+        for name, expected in identity.items():
+            if _canonical(record.get(name)) != _canonical(expected):
+                raise SystemExit(f"{path}: record {record.get('id')!r} {name} {record.get(name)!r} "
+                                 f"contradicts its manifest ({sidecar}): {expected!r}")
+    return official, commit if isinstance(commit, str) else None, version, planner
+
+
+def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict], RunIdentity]:
+    """``(system, {id: record}, identity)`` for the gold ids the run contains."""
     records = _jsonl(path)
     if not records:
         raise ValueError(f"{path}: no records")
@@ -318,6 +428,13 @@ def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict]]:
     if len(systems) != 1 or len(manifests) != 1:
         raise ValueError(f"{path}: records of several runs (systems {sorted(map(str, systems))}, "
                          f"{len(manifests)} manifest ids)")
+    fingerprints = {r.get("semantic_fingerprint") for r in records}
+    if len(fingerprints) != 1:
+        raise SystemExit(f"{path}: records carry several semantic fingerprints "
+                         f"{sorted(map(str, fingerprints))}")
+    fingerprint = fingerprints.pop()
+    official, commit, version, planner = _sidecar(path, records, next(iter(manifests)), fingerprint)
+    identity = RunIdentity(path, fingerprint, official, commit, version, planner)
     by_id: dict[str, dict] = {}
     for record in records:
         key = str(record["id"])
@@ -326,7 +443,64 @@ def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict]]:
         by_id[key] = record
         if key in gold and record.get("question") != gold[key]["question"]:
             raise ValueError(f"{path}: id {record['id']!r} was asked a different question than the gold")
-    return systems.pop(), {key: by_id[key] for key in gold if key in by_id}
+    return systems.pop(), {key: by_id[key] for key in gold if key in by_id}, identity
+
+
+def check_fingerprints(identities: list[RunIdentity]) -> str | None:
+    """Refuse runs of different semantic definitions; the note when none recorded one."""
+    recorded = [i for i in identities if i.fingerprint is not None]
+    if not recorded:
+        return NOT_RECORDED if identities else None
+    missing = [i for i in identities if i.fingerprint is None]
+    if missing:
+        raise SystemExit(f"runs without a semantic fingerprint ({', '.join(str(i.path) for i in missing)}) "
+                         f"cannot be scored with runs that have one ({recorded[0].path}: "
+                         f"{recorded[0].fingerprint})")
+    first = recorded[0]
+    for other in recorded[1:]:
+        if other.fingerprint != first.fingerprint:
+            raise SystemExit(f"semantic fingerprints differ: {first.fingerprint} ({first.path}) vs "
+                             f"{other.fingerprint} ({other.path})")
+    return None
+
+
+def check_comparability(identities: list[RunIdentity]) -> None:
+    """Refuse a controlled comparison (two or more runs: paired or consistency) whose runs cannot
+    be shown to share one planner: they must share one manifest version; version-3 runs must
+    record identical planner settings; and runs without planner provenance (historical versions,
+    or no manifest) may be compared only as exploratory runs, never official ones."""
+    if len(identities) < 2:
+        return
+    versions = {i.manifest_version for i in identities}
+    if len(versions) > 1:
+        listed = ", ".join(f"{i.path}: {i.manifest_version if i.manifest_version is not None else 'no manifest'}"
+                           for i in identities)
+        raise SystemExit(f"manifest versions differ ({listed}); runs of different manifest versions "
+                         "cannot be compared")
+    if versions.pop() == PLANNER_MANIFEST_VERSION:
+        first = identities[0]
+        for other in identities[1:]:
+            if _canonical(other.paraphrase) != _canonical(first.paraphrase):
+                raise SystemExit(f"planner settings differ: {first.paraphrase} ({first.path}) vs "
+                                 f"{other.paraphrase} ({other.path}); runs of different planners cannot "
+                                 "be compared")
+        return
+    official = [i for i in identities if i.official]
+    if official:
+        raise SystemExit(f"official runs without recorded planner settings "
+                         f"({', '.join(f'{i.path}: version {i.manifest_version}' for i in official)}) "
+                         f"cannot form a controlled comparison; an official comparison needs manifest "
+                         f"version {PLANNER_MANIFEST_VERSION} runs (planner settings recorded). Score "
+                         "each historical run on its own")
+
+
+def run_label(identities: list[RunIdentity]) -> Literal["official", "exploratory"]:
+    """``official`` only when every run is official, at one commit, with one fingerprint."""
+    if (identities and all(i.official for i in identities)
+            and len({i.commit for i in identities}) == 1 and identities[0].commit is not None
+            and len({i.fingerprint for i in identities}) == 1 and identities[0].fingerprint is not None):
+        return "official"
+    return "exploratory"
 
 
 # --- aggregates -----------------------------------------------------------------------------
@@ -402,10 +576,31 @@ def summarize(rows: list[dict]) -> dict:
         "refusal_rate": _rate(sum(r["status"] in ("refused", "clarify") for r in rows), n),
         "execution_failure_rate": _rate(sum(r["status"] == "error" for r in rows), n),
     }
+    totals: dict[str, dict] = {}
+    planner = []
+    for r in rows:
+        for schema, usage in (r.get("tokens_by_stage") or {}).items():
+            if not usage.get("complete"):
+                continue
+            total = totals.setdefault(schema, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "questions": 0})
+            total["calls"] += usage["calls"]
+            total["input_tokens"] += usage["input_tokens"]
+            total["output_tokens"] += usage["output_tokens"]
+            total["questions"] += 1
+            if schema == "QueryPlan":
+                planner.append(usage["input_tokens"])
+    stages = {schema: {"calls": t["calls"], "input_tokens": t["input_tokens"],
+                       "output_tokens": t["output_tokens"],
+                       "input_tokens_per_question": t["input_tokens"] / t["questions"]}
+              for schema, t in sorted(totals.items())}
     return {"n": n, "answerable": len(answerable_rows), "unanswerable": len(unanswerable_rows),
             "verdicts": {v: verdicts[v] for v in VERDICTS},
             "not_answered_reasons": dict(Counter(r["reason"] for r in rows if not r["answered"])),
-            "quality": quality, "engineering": engineering}
+            "quality": quality, "engineering": engineering,
+            "planner_input_tokens_mean": _mean(planner),
+            "planner_input_tokens_p50": percentile(planner, 50),
+            "planner_input_tokens_p95": percentile(planner, 95),
+            "stages": stages}
 
 
 def by_question_type(rows: list[dict]) -> dict[str, dict]:
@@ -491,7 +686,9 @@ def _table(names: list[str], rows: list[tuple[str, list[str]]]) -> list[str]:
 
 
 def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dict | None,
-             comparison_types: dict | None, consistencies: dict[str, dict | None]) -> str:
+             comparison_types: dict | None, consistencies: dict[str, dict | None],
+             identities: dict[str, RunIdentity] | None = None, note: str | None = None,
+             consistency_labels: dict[str, str] | None = None, paired_label: str = "exploratory") -> str:
     names = list(summaries)
     q = {n: summaries[n]["quality"] for n in names}
     e = {n: summaries[n]["engineering"] for n in names}
@@ -521,6 +718,12 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
                         ("Latency P95 (s)", cells(e, "latency_p95_s", lambda v: _num(v, 1))),
                         ("Tokens / query (mean)", cells(e, "tokens_mean", lambda v: _num(v, 0))),
                         ("Tokens / query (P95)", cells(e, "tokens_p95", lambda v: _num(v, 0))),
+                        ("Planner input tokens / query (mean)",
+                         cells(summaries, "planner_input_tokens_mean", lambda v: _num(v, 0))),
+                        ("Planner input tokens / query (P50)",
+                         cells(summaries, "planner_input_tokens_p50", lambda v: _num(v, 0))),
+                        ("Planner input tokens / query (P95)",
+                         cells(summaries, "planner_input_tokens_p95", lambda v: _num(v, 0))),
                         ("Cost / query (USD)", cells(e, "cost_per_query_usd", lambda v: _num(v, 4))),
                         ("LLM calls (mean)", cells(e, "llm_calls_mean", _num)),
                         ("LLM calls (P95)", cells(e, "llm_calls_p95", _num)),
@@ -532,8 +735,31 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
                         ("Consistency (same answer)",
                          [_pct((consistencies.get(n.split("#")[0]) or {}).get("answer_consistency"))
                           for n in names])]
-    lines = ["## Answer quality", *_table(names, quality_rows), "", "## Engineering", *_table(names, engineering_rows),
-             "", "## By question type (answer accuracy, n)"]
+    lines = []
+    if identities:
+        lines += ["## Runs"]
+        lines += [f"- {n}: official={str(i.official).lower()}, commit={i.commit or '-'}, "
+                  f"fingerprint={(i.fingerprint or '-')[:12]}, "
+                  f"manifest_version={i.manifest_version if i.manifest_version is not None else '-'}"
+                  for n, i in identities.items()]
+        if note:
+            lines.append(f"- Note: {note}")
+        lines.append("")
+    lines += ["## Answer quality", *_table(names, quality_rows), "", "## Engineering", *_table(names, engineering_rows)]
+    schemas = sorted({s for n in names for s in summaries[n]["stages"]})
+    if schemas:
+        lines += ["", "## Tokens by stage (calls / input / output / input per question)"]
+        lines += _table(names, [(schema, [
+            "–" if schema not in summaries[n]["stages"] else
+            "{calls} / {input_tokens} / {output_tokens} / {input_tokens_per_question:.0f}".format(
+                **summaries[n]["stages"][schema]) for n in names]) for schema in schemas])
+    for system, label in (consistency_labels or {}).items():
+        if consistencies.get(system):
+            lines += ["", f"## Consistency: {system} ({label})",
+                      f"Answer consistency {_pct(consistencies[system]['answer_consistency'])}, correctness "
+                      f"consistency {_pct(consistencies[system]['correctness_consistency'])} over "
+                      f"{consistencies[system]['n']} questions, {consistencies[system]['runs']} runs."]
+    lines += ["", "## By question type (answer accuracy, n)"]
     type_rows = []
     for name in (*QUESTION_TYPES, "other"):
         if not any(name in types[n] for n in names):
@@ -544,7 +770,7 @@ def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dic
     lines += _table(names, type_rows)
     if comparison is not None:
         a, b = names[0], next(n for n in names if n.split("#")[0] != names[0].split("#")[0])
-        lines += ["", f"## Paired comparison: {a} vs {b}",
+        lines += ["", f"## Paired comparison: {a} vs {b} ({paired_label})",
                   f"Overall over {comparison['n']} questions: both correct {comparison['both_correct']}, "
                   f"only {a} {comparison['only_a_correct']}, only {b} {comparison['only_b_correct']}, "
                   f"neither {comparison['neither_correct']}; exact McNemar p = {comparison['mcnemar_exact_p']:.4g}."]
@@ -583,22 +809,25 @@ def main(argv: list[str] | None = None) -> int:
         runs = [load_run(path, gold) for path in args.run]
     except ValueError as error:
         parser.error(str(error))
-    systems = list(dict.fromkeys(system for system, _ in runs))
+    note = check_fingerprints([identity for _, _, identity in runs])
+    check_comparability([identity for _, _, identity in runs])
+    systems = list(dict.fromkeys(system for system, _, _ in runs))
     if len(systems) > 2:
         parser.error(f"runs of more than two systems: {systems}")
-    for (_, records), path in zip(runs, args.run):
+    for (_, records, _), path in zip(runs, args.run):
         missing = len(gold) - len(records)
         if missing and not args.allow_partial:
             parser.error(f"{path} misses {missing} of {len(gold)} gold ids; pass --allow-partial to score it")
 
     corpus = Corpus(args.db) if args.db is not None else None
     try:
-        labels, rows = [], {}
+        labels, rows, identities = [], {}, {}
         seen: Counter[str] = Counter()
-        for system, records in runs:
+        for system, records, identity in runs:
             seen[system] += 1
             label = system if seen[system] == 1 else f"{system}#{seen[system]}"
             labels.append(label)
+            identities[label] = identity
             rows[label] = [score_record(gold[key], record, corpus) for key, record in records.items()]
     finally:
         if corpus is not None:
@@ -612,7 +841,11 @@ def main(argv: list[str] | None = None) -> int:
         comparison = paired(rows[systems[0]], rows[systems[1]])
         comparison_types = paired_by_type(rows[systems[0]], rows[systems[1]])
     report_labels = list(labels)
-    print(markdown(summaries, types, comparison, comparison_types, consistencies))
+    consistency_labels = {system: run_label([identities[l] for l in labels if l.split("#")[0] == system])
+                          for system in systems}
+    paired_label = run_label([identities[next(l for l in labels if l.split("#")[0] == s)] for s in systems])
+    print(markdown(summaries, types, comparison, comparison_types, consistencies, identities, note,
+                   consistency_labels, paired_label))
     if corpus is None:
         print("\n(No --db: faithfulness, citation, hallucination and retrieval metrics were not computed.)")
     if args.out_dir is not None:
@@ -625,7 +858,12 @@ def main(argv: list[str] | None = None) -> int:
                    "db": None if args.db is None else str(args.db.resolve()),
                    "systems": summaries, "by_question_type": types,
                    "by_gold_review_status": {label: by_review_status(rows[label]) for label in labels},
-                   "consistency": consistencies, "paired": comparison, "paired_by_question_type": comparison_types}
+                   "consistency": consistencies, "paired": comparison, "paired_by_question_type": comparison_types,
+                   "identity": {label: {"official": i.official, "commit": i.commit, "fingerprint": i.fingerprint,
+                                        "manifest_version": i.manifest_version, "paraphrase": i.paraphrase}
+                                for label, i in identities.items()},
+                   "semantic_note": note,
+                   "consistency_label": consistency_labels, "paired_label": paired_label}
         (args.out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
                                                    encoding="utf-8")
     return 0

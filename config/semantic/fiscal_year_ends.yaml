@@ -1,0 +1,5 @@
+# Verified fiscal year-end dates: ticker -> fiscal year -> "MM-DD".
+# Filled by the Data team (or the user) after reviewing the output of a generation step added in a
+# later task (scripts/extract_fiscal_year_ends.py). A missing entry means "not verified"; it is
+# never inferred from other years or companies.
+{}

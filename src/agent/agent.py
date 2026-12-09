@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 
 from src.agent.answer import answer_text, leaf_detail, need_detail, refusal_text
 from src.agent.gather import Gatherer
 from src.agent.llm import CountingLlm, LlmUnavailable
-from src.agent.metrics import map_metrics
+from src.agent.metrics import _template_for, map_metrics
 from src.agent.present import answer_data, gather_data, metrics_data, plan_data, solve_data
 from src.agent.solver import Attempt, build_context, solve
 from src.agent.types import AgentConfig, AgentRun, DataNeed, LeafLog, StepEvent
@@ -18,15 +17,8 @@ from src.calculation.metric_tree import MetricTree
 from src.extraction.extractor import CellLocator, LeafExtractor
 from src.extraction.llm_fallback import LlmCellLocator, PointerAnswer
 from src.extraction.templates import TickerTemplates
-from src.preprocess.cleaner import fold_text
 from src.query_paraphrase.schemas import QATurn, QueryPlan
-
-# Folded words of a full-year period; anything else in Subquery.period is a sub-annual period.
-_ANNUAL_WORDS = frozenset({"nam", "ca", "tron", "tai", "chinh", "fy", "full", "fiscal", "year", "annual"})
-_TWELVE_MONTHS = re.compile(r"\b12 thang\b")
-# "cuối năm" (end-of-year balance) is annual; "cuối" alone or before another period is not.
-_END_OF_YEAR = re.compile(r"\bcuoi nam\b")
-_YEAR = re.compile(r"(?:19|20|21)\d{2}")
+from src.semantic import SemanticLayer
 
 _TITLES = {
     "plan": "Phân tích câu hỏi",
@@ -61,7 +53,14 @@ class ReasoningAgent:
         extractor_factory: Callable[[CellLocator | None], LeafExtractor],
         llm: CountingLlm,
         config: AgentConfig = AgentConfig(),
+        *,
+        semantic: SemanticLayer | None = None,
     ):
+        if semantic is None:
+            semantic = SemanticLayer.load(templates=templates)
+        elif tree is not semantic.tree or templates is not semantic.templates:
+            raise ValueError("tree and templates must be those of the semantic layer")
+        self._semantic = semantic
         self._paraphraser = paraphraser
         self._tree = tree
         self._templates = templates
@@ -104,12 +103,20 @@ class ReasoningAgent:
     def _answer(self, question: str, qa_history, emit,
                 evidence: list[LeafLog]) -> tuple[Answer, tuple[FactSource, ...]]:
         plan = self._plan(question, qa_history, emit)
-        mappings, tree = map_metrics(plan, self._tree, self._templates, self._llm)
+        mappings, tree = map_metrics(plan, self._semantic, self._llm)
         emit("metrics", metrics_data(mappings))
         unmapped = [sq for sq, m in zip(plan.subqueries, mappings) if m.node_id is None]
         if unmapped:
-            raise _refuse("metric_unmapped", [f"{sq.id}: {sq.metric_text or sq.metric or sq.question}"
-                                              for sq in unmapped])
+            by_id = {m.subquery_id: m for m in mappings}
+            lines = []
+            for sq in unmapped:
+                text = sq.metric_text or sq.metric or sq.question
+                if by_id[sq.id].how == "inapplicable":
+                    template = _template_for(self._templates, sq.ticker)
+                    lines.append(f"{sq.id}: {text} — chỉ tiêu không áp dụng cho mẫu báo cáo {template}")
+                else:
+                    lines.append(f"{sq.id}: {text}")
+            raise _refuse("metric_unmapped", lines)
 
         config, llm = self._config, self._llm
         locator = (LlmCellLocator(lambda p: llm(p, PointerAnswer), llm_errors=(LlmUnavailable,))
@@ -159,32 +166,21 @@ class ReasoningAgent:
             raise _refuse("plan_invalid", messages)
         plan = result.plan
         emit("plan", plan_data(plan))
-        missing = [line for sq in plan.subqueries for line in _missing_fields(sq)]
+        missing = [line for sq in plan.subqueries for line in _missing_fields(sq, self._semantic)]
         if missing:
             raise _refuse("plan_invalid", missing)
         return plan
 
 
-def _missing_fields(sq) -> list[str]:
+def _missing_fields(sq, semantic: SemanticLayer) -> list[str]:
     lines = []
     if sq.ticker is None:
         lines.append(f"{sq.id}: thiếu mã cổ phiếu ({sq.question})")
     if sq.year is None:
         lines.append(f"{sq.id}: thiếu năm ({sq.question})")
-    if not _annual(sq.period):
+    support = semantic.period_support(sq.period, sq.ticker, sq.year)
+    if support == "unsupported":
         lines.append(f"{sq.id}: kỳ {sq.period} không được hỗ trợ (chỉ có số liệu năm)")
+    elif support == "unverified":
+        lines.append(f"{sq.id}: kỳ {sq.period}: ngày kết thúc năm tài chính chưa được xác minh")
     return lines
-
-
-def _annual(period: str | None) -> bool:
-    """True for no period or a full-year wording ("năm", "cả năm 2023", "FY2023", "12 tháng",
-    "cuối năm" for an end-of-year balance).
-
-    Facts are annual only, so any other period (quý 2, 6 tháng, H1, nửa đầu năm, cuối quý, ...)
-    is refused rather than answered with the full-year value.
-    """
-    if period is None:
-        return True
-    folded = _END_OF_YEAR.sub(" ", _TWELVE_MONTHS.sub(" ", fold_text(period)))
-    words = re.findall(r"[a-z]+|\d+", folded)
-    return all(w in _ANNUAL_WORDS or _YEAR.fullmatch(w) for w in words)

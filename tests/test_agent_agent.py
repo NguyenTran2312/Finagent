@@ -1,6 +1,11 @@
+import shutil
+import tempfile
+import types
 import unittest
+from pathlib import Path
 
-from src.agent.agent import ReasoningAgent, _annual
+from config.settings import PROJECT_ROOT
+from src.agent.agent import ReasoningAgent
 from src.agent.llm import CountingLlm, LlmMalformedOutput, LlmUnavailable
 from src.agent.metrics import MetricChoice, MetricChoices
 from src.agent.present import plan_data
@@ -10,11 +15,12 @@ from src.extraction.extractor import LeafExtractor
 from src.query_paraphrase import QATurn, QueryParaphraser, QueryPlan
 from tests.agent_fixtures import ScriptedLlm
 from tests.test_extraction_extractor import default_store, templates, tree
+from src.semantic import SemanticLayer
 from tests.test_query_validation import REGISTRY, SETTINGS, plan, sq
 
 Q_LOOKUP = "Chi phí lãi vay năm 2023 của VJC là bao nhiêu tỷ đồng?"
 LOOKUP_PLAN = QueryPlan.model_validate(
-    plan(Q_LOOKUP, sq(ticker="VJC", year=2023, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+    plan(Q_LOOKUP, sq(ticker="VJC", year=2023, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
 INTEREST_2023 = NeedModel(node_id="interest_expense", ticker="VJC", year=2023)
 GOOD_CODE = 'def solution():\n    return answer(fact("interest_expense", "VJC", 2023), "ty")\n'
 BAD_CODE = 'def solution():\n    import os\n    return answer(fact("interest_expense", "VJC", 2023), "ty")\n'
@@ -24,13 +30,30 @@ def draft(code=GOOD_CODE, value="-1950.25", needs=(INTEREST_2023,)):
     return SolutionDraft(code=code, claimed_value=value, claimed_unit="ty", needs=list(needs))
 
 
-def make_agent(*replies, config=AgentConfig()):
+def make_agent(*replies, config=AgentConfig(), semantic=None):
     scripted = ScriptedLlm(*replies)
     llm = CountingLlm(scripted)
     paraphraser = QueryParaphraser(lambda p: llm(p, QueryPlan), registry=REGISTRY, settings=SETTINGS,
-                                   provider_errors=(LlmUnavailable,))
-    factory = lambda locator: LeafExtractor(default_store(), tree, templates, fallback=locator)
-    return ReasoningAgent(paraphraser, tree, templates, factory, llm, config), scripted, llm
+                                   provider_errors=(LlmUnavailable,), semantic=semantic)
+    agent_tree, agent_templates = (tree, templates) if semantic is None else (semantic.tree, semantic.templates)
+    factory = lambda locator: LeafExtractor(default_store(), agent_tree, agent_templates, fallback=locator)
+    return ReasoningAgent(paraphraser, agent_tree, agent_templates, factory, llm, config,
+                          semantic=semantic), scripted, llm
+
+
+def with_plan(agent, query_plan):
+    """Let the agent's validated-plan step see ``query_plan`` as a valid paraphrase (no LLM)."""
+    agent._paraphraser = types.SimpleNamespace(
+        paraphrase=lambda *args, **kwargs: types.SimpleNamespace(status="valid", plan=query_plan, issues=[]))
+    return agent
+
+
+def fye_layer(tmp):
+    semantic_dir = Path(tmp) / "semantic"
+    semantic_dir.mkdir()
+    shutil.copy(PROJECT_ROOT / "config" / "semantic" / "dimensions.yaml", semantic_dir / "dimensions.yaml")
+    (semantic_dir / "fiscal_year_ends.yaml").write_text('HSG:\n  2017: "09-30"\n', encoding="utf-8", newline="\n")
+    return SemanticLayer.load(semantic_dir=semantic_dir, registry=REGISTRY, templates=templates)
 
 
 def kinds(run):
@@ -64,7 +87,7 @@ class ReasoningAgentTest(unittest.TestCase):
         self.assertSingleAnswerEvent(run)
         self.assertEqual(run.events[-1].data["sources"], [f"{source.row_label} — VJC23C, trang {source.page}"])
         self.assertEqual(run.events[1].data["mappings"],
-                         [{"subquery_id": "q1", "node_id": "interest_expense", "how": "alias"}])
+                         [{"subquery_id": "q1", "node_id": "interest_expense", "how": "catalog"}])
         self.assertEqual([(l["leaf_id"], l["outcome"]) for l in run.events[2].data["leaves"]],
                          [("interest_expense", "Found")])
 
@@ -78,7 +101,7 @@ class ReasoningAgentTest(unittest.TestCase):
         question = "Còn năm 2023 của công ty đó?"
         history = [QATurn(question="Doanh thu VJC và HPG năm 2022?")]
         scripted_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2023, metric="revenue", refs={"ticker": 0, "metric": 0})))
+            plan(question, sq(ticker="VJC", year=2023, metric="net_revenue", refs={"ticker": 0, "metric": 0})))
         agent, scripted, _ = make_agent(scripted_plan)
         run = agent.run(question, history)
         self.assertEqual((run.status, run.reason, run.answer), ("clarify", "clarify", None))
@@ -93,7 +116,7 @@ class ReasoningAgentTest(unittest.TestCase):
         question = "Còn năm 2023?"
         history = [{"question": "Doanh thu VJC năm 2022 là bao nhiêu?", "answer": "Khoảng 40.000 tỷ đồng."}]
         scripted_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2023, metric="revenue", refs={"ticker": 0, "metric": 0})))
+            plan(question, sq(ticker="VJC", year=2023, metric="net_revenue", refs={"ticker": 0, "metric": 0})))
         agent, scripted, _ = make_agent(scripted_plan, LlmUnavailable("TimeoutError"))
         run = agent.run(question, history)
         self.assertIn("Doanh thu VJC năm 2022 là bao nhiêu?", scripted.prompts[0])
@@ -102,7 +125,7 @@ class ReasoningAgentTest(unittest.TestCase):
     def test_invalid_plan_refused(self):
         # An invalid plan gets one repair paraphrase; a second invalid plan is refused.
         scripted_plan = QueryPlan.model_validate(
-            plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+            plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
         agent, scripted, _ = make_agent(scripted_plan, scripted_plan)
         run = agent.run(Q_LOOKUP)
         self.assertEqual((run.status, run.reason, run.answer), ("refused", "plan_invalid", None))
@@ -114,7 +137,7 @@ class ReasoningAgentTest(unittest.TestCase):
 
     def test_invalid_plan_repaired_once_with_validator_feedback(self):
         bad_plan = QueryPlan.model_validate(
-            plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+            plan(Q_LOOKUP, sq(ticker="VJC", year=2022, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
         agent, scripted, _ = make_agent(bad_plan, LOOKUP_PLAN, draft())
         run = agent.run(Q_LOOKUP)
         self.assertEqual(run.status, "answered", run.text)
@@ -129,7 +152,7 @@ class ReasoningAgentTest(unittest.TestCase):
 
     def test_clarify_and_unavailable_are_not_repaired(self):
         question = "Doanh thu ZZZ năm 2023?"
-        unknown = QueryPlan.model_validate(plan(question, sq(ticker="VJC", year=2023, metric="revenue")))
+        unknown = QueryPlan.model_validate(plan(question, sq(ticker="VJC", year=2023, metric="net_revenue")))
         agent, scripted, _ = make_agent(unknown)
         run = agent.run(question)
         self.assertEqual((run.status, run.llm_calls, len(scripted.prompts)), ("clarify", 1, 1))
@@ -139,7 +162,7 @@ class ReasoningAgentTest(unittest.TestCase):
 
     def test_missing_ticker_refused(self):
         question = "Doanh thu năm 2023 là bao nhiêu?"
-        agent, _, _ = make_agent(QueryPlan.model_validate(plan(question, sq(year=2023, metric="revenue"))))
+        agent, _, _ = make_agent(QueryPlan.model_validate(plan(question, sq(year=2023, metric="net_revenue"))))
         run = agent.run(question)
         self.assertEqual((run.status, run.reason), ("refused", "plan_invalid"))
         self.assertIn("- q1", run.text)
@@ -150,7 +173,7 @@ class ReasoningAgentTest(unittest.TestCase):
     def test_sub_annual_period_refused(self):
         question = "Doanh thu quý 2 năm 2023 của VJC là bao nhiêu?"
         scripted_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2023, metric="revenue", period="quý 2")))
+            plan(question, sq(ticker="VJC", year=2023, metric="net_revenue", period="quý 2")))
         agent, _, _ = make_agent(scripted_plan)
         run = agent.run(question)
         self.assertEqual((run.status, run.reason, run.answer), ("refused", "plan_invalid", None))
@@ -158,15 +181,61 @@ class ReasoningAgentTest(unittest.TestCase):
         self.assertEqual((run.llm_calls, kinds(run)), (1, ["plan", "answer"]))
         self.assertSingleAnswerEvent(run)
 
-    def test_annual_periods_supported(self):
-        for period in (None, "năm", "cả năm 2023", "Năm tài chính 2023", "FY2023", "12 tháng", "2023",
-                       "cuối năm", "Cuối năm 2022", "tại cuối năm"):
+    def test_period_refusals_follow_period_support(self):
+        question = "Doanh thu năm 2023 của VJC là bao nhiêu?"
+        supported = (None, "năm", "cả năm 2023", "Năm tài chính 2023", "FY2023", "12 tháng", "2023",
+                     "cuối năm", "Cuối năm 2022", "tại cuối năm")
+        unsupported = ("quý 2", "Q2/2023", "6 tháng đầu năm", "H1", "nửa đầu năm", "9 tháng", "tháng 12",
+                       "bán niên", "lũy kế", "cuối quý 2", "cuối kỳ", "cuối", "cuối tháng 6 năm 2023")
+        for period, refused in [(p, False) for p in supported] + [(p, True) for p in unsupported]:
             with self.subTest(period=period):
-                self.assertTrue(_annual(period))
-        for period in ("quý 2", "Q2/2023", "6 tháng đầu năm", "H1", "nửa đầu năm", "9 tháng", "tháng 12",
-                       "bán niên", "lũy kế", "cuối quý 2", "cuối kỳ", "cuối", "cuối tháng 6 năm 2023"):
-            with self.subTest(period=period):
-                self.assertFalse(_annual(period))
+                agent, _, _ = make_agent()
+                with_plan(agent, QueryPlan.model_validate(
+                    plan(question, sq(ticker="VJC", year=2023, metric="net_revenue", period=period))))
+                try:
+                    agent._plan(question, (), lambda *args, **kwargs: None)
+                    reason = None
+                except Exception as error:  # the agent's internal _Finished
+                    reason = getattr(error, "reason", repr(error))
+                self.assertEqual(reason, "plan_invalid" if refused else None)
+
+    def test_verified_fiscal_year_end_date_is_answered_path(self):
+        question = "Doanh thu HSG ngày 30/09/2017 là bao nhiêu?"
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _, _ = make_agent(semantic=fye_layer(tmp))
+            with_plan(agent, QueryPlan.model_validate(
+                plan(question, sq(ticker="HSG", year=2017, metric="net_revenue", period="30/09/2017"))))
+            result = agent._plan(question, (), lambda *args, **kwargs: None)
+            self.assertEqual(result.subqueries[0].period, "30/09/2017")
+
+    def test_unverified_date_refused_with_message(self):
+        question = "Doanh thu VNM ngày 30/09/2017 là bao nhiêu?"
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _, _ = make_agent(semantic=fye_layer(tmp))
+            with_plan(agent, QueryPlan.model_validate(
+                plan(question, sq(ticker="VNM", year=2017, metric="net_revenue", period="30/09/2017"))))
+            run = agent.run(question)
+            self.assertEqual((run.status, run.reason), ("refused", "plan_invalid"))
+            self.assertIn("ngày kết thúc năm tài chính chưa được xác minh", run.text)
+
+    def test_inherited_quarter_refused_not_annual(self):
+        question = "Doanh thu quý 2 năm 2023 của VJC là bao nhiêu?"
+        agent, _, _ = make_agent()
+        with_plan(agent, QueryPlan.model_validate(
+            plan(question, sq(ticker="VJC", year=2023, metric="net_revenue", period="quý 2"))))
+        run = agent.run(question)
+        self.assertEqual((run.status, run.reason), ("refused", "plan_invalid"))
+        self.assertIn("kỳ quý 2 không được hỗ trợ (chỉ có số liệu năm)", run.text)
+
+    def test_inapplicable_refusal_names_template(self):
+        question = "Hàng tồn kho của ACB năm 2023 là bao nhiêu?"
+        agent, _, llm = make_agent()
+        with_plan(agent, QueryPlan.model_validate(
+            plan(question, sq(ticker="ACB", year=2023, metric_text="hàng tồn kho"))))
+        run = agent.run(question)
+        self.assertEqual((run.status, run.reason), ("refused", "metric_unmapped"))
+        self.assertIn("hàng tồn kho — chỉ tiêu không áp dụng cho mẫu báo cáo bank", run.text)
+        self.assertEqual(llm.calls, 0)  # no mapping call
 
     def test_malformed_draft_is_repaired(self):
         agent, _, _ = make_agent(LOOKUP_PLAN, LlmMalformedOutput("ValidationError"), draft())
@@ -198,7 +267,7 @@ class ReasoningAgentTest(unittest.TestCase):
     def test_facts_missing_refused(self):
         question = "Chi phí lãi vay năm 2021 của VJC là bao nhiêu tỷ đồng?"
         scripted_plan = QueryPlan.model_validate(
-            plan(question, sq(ticker="VJC", year=2021, metric_text="chi phí lãi vay", unit="tỷ đồng")))
+            plan(question, sq(ticker="VJC", year=2021, metric="interest_expense", metric_text="chi phí lãi vay", unit="tỷ đồng")))
         code = 'def solution():\n    return answer(fact("interest_expense", "VJC", 2021), "ty")\n'
         need = NeedModel(node_id="interest_expense", ticker="VJC", year=2021)
         agent, _, _ = make_agent(scripted_plan, draft(code=code, value="-1", needs=(need,)))

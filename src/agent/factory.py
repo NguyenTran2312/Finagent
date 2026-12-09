@@ -6,18 +6,16 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from config.settings import PROJECT_ROOT
+from config.settings import ParaphraseSettings
 from src.agent.agent import ReasoningAgent
 from src.agent.llm import CountingLlm, LlmUnavailable
 from src.agent.types import AgentConfig
-from src.calculation.metric_tree import MetricTree
 from src.extraction.extractor import CellLocator, LeafExtractor
 from src.extraction.report_store import SqliteReportStore
 from src.extraction.retrieval import TableRetriever
-from src.extraction.templates import load_ticker_templates
-from src.query_paraphrase.entities import EntityRegistry
 from src.query_paraphrase.paraphraser import QueryParaphraser
 from src.query_paraphrase.schemas import QueryPlan
+from src.semantic import SemanticLayer, default_layer
 
 
 # Opened retrievers are shared by every agent: a new AgentConfig (slider, toggle) must not reload
@@ -51,14 +49,23 @@ def build_agent(
     bm25_dir: Path,
     chroma_dir: Path | None,
     retriever_wrapper: Callable[[TableRetriever], TableRetriever] | None = None,
+    semantic: SemanticLayer | None = None,
+    paraphrase_settings: ParaphraseSettings | None = None,
 ) -> ReasoningAgent:
-    """``retriever_wrapper`` (e.g. a call counter) wraps the shared retriever for this agent only."""
+    """``retriever_wrapper`` (e.g. a call counter) wraps the shared retriever for this agent only.
+
+    ``semantic`` (None: the process-cached default layer) is the one layer the paraphraser and the
+    agent share, so both experimental systems read identical metric, scope and period definitions.
+    ``paraphrase_settings`` is given to the paraphraser (None: it resolves them from the
+    environment itself, as before).
+    """
+    semantic = semantic if semantic is not None else default_layer()
+    if config.default_scope not in semantic.scope_terms():
+        raise ValueError(f"default_scope {config.default_scope!r} is not a scope of the semantic layer")
     store = SqliteReportStore(db)
-    tree = MetricTree.load()
-    templates = load_ticker_templates()
-    registry = EntityRegistry.from_csv(PROJECT_ROOT / "data" / "code_stock.csv")
-    paraphraser = QueryParaphraser(lambda prompt: llm(prompt, QueryPlan), registry=registry,
-                                   provider_errors=(LlmUnavailable,))
+    tree, templates = semantic.tree, semantic.templates
+    paraphraser = QueryParaphraser(lambda prompt: llm(prompt, QueryPlan), provider_errors=(LlmUnavailable,),
+                                   semantic=semantic, settings=paraphrase_settings)
     def retriever():
         if config.retriever_mode == "none":
             return None
@@ -68,4 +75,4 @@ def build_agent(
     def extractor_factory(locator: CellLocator | None) -> LeafExtractor:
         return LeafExtractor(store, tree, templates, fallback=locator, retriever=retriever())
 
-    return ReasoningAgent(paraphraser, tree, templates, extractor_factory, llm, config)
+    return ReasoningAgent(paraphraser, tree, templates, extractor_factory, llm, config, semantic=semantic)

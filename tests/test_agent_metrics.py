@@ -1,18 +1,19 @@
+import typing
 import unittest
 
-from src.agent.metrics import (
-    CATALOG_TO_TREE, MetricChoice, MetricChoices, MetricMapping, map_metrics,
-)
-from src.calculation.metric_tree import MetricTree
+from src.agent.metrics import MetricChoice, MetricChoices, MetricMapping, map_metrics
+from src.semantic import SemanticLayer
 from src.extraction.templates import TickerTemplates
 from src.query_paraphrase.schemas import QueryPlan
 from tests.agent_fixtures import ScriptedLlm
 from tests.test_query_validation import plan, sq
 
 TEMPLATES = TickerTemplates({"VJC": "corporate", "ACB": "bank"})
-GOOD_PROPOSAL = {"id": "cash_to_assets", "label_vi": "Tiền trên tổng tài sản", "aliases": [],
-                 "templates": ["corporate"], "dimension": "ratio",
-                 "formulas": ["cash_and_equivalents / total_assets"]}
+
+
+class FailLlm:
+    def __call__(self, prompt, schema):
+        raise AssertionError("LLM must not be called")
 
 
 def make_plan(*subqueries):
@@ -22,18 +23,20 @@ def make_plan(*subqueries):
 class MetricMappingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tree = MetricTree.load()
+        cls.layer = SemanticLayer.load(templates=TEMPLATES)
+        cls.tree = cls.layer.tree
 
     def run_map(self, p, llm):
-        return map_metrics(p, self.tree, TEMPLATES, llm)
+        return map_metrics(p, self.layer, llm)
 
-    def test_catalog_map_targets_exist_in_tree(self):
-        for target in CATALOG_TO_TREE.values():
-            self.assertTrue(self.tree.applies(target, "corporate"), target)
+    def test_former_catalog_targets_resolve_by_id(self):
+        for target in ("net_revenue", "profit_before_tax", "profit_after_tax",
+                       "profit_after_tax_parent_share"):
+            self.assertEqual(self.layer.resolve_id(target, "corporate").status, "matched", target)
 
     def test_catalog_metric_maps_without_llm(self):
         llm = ScriptedLlm()
-        mappings, tree = self.run_map(make_plan(sq(ticker="VJC", year=2023, metric="revenue")), llm)
+        mappings, tree = self.run_map(make_plan(sq(ticker="VJC", year=2023, metric="net_revenue")), llm)
         self.assertEqual(mappings, (MetricMapping("q1", "net_revenue", "catalog"),))
         self.assertIs(tree, self.tree)
         self.assertEqual(llm.prompts, [])
@@ -75,24 +78,53 @@ class MetricMappingTests(unittest.TestCase):
         mappings, _ = self.run_map(make_plan(sq(ticker="VJC", year=2023, metric_text="zzz")), llm)
         self.assertEqual(mappings, (MetricMapping("q1", None, "unmapped"),))
 
-    def test_valid_proposal_extends_tree(self):
-        llm = ScriptedLlm(MetricChoices(choices=[MetricChoice(subquery_id="q1", proposal=GOOD_PROPOSAL)]))
-        mappings, tree = self.run_map(make_plan(sq(ticker="VJC", year=2023, metric_text="zzz")), llm)
-        self.assertEqual(mappings, (MetricMapping("q1", "cash_to_assets", "proposal"),))
-        self.assertTrue(tree.applies("cash_to_assets", "corporate"))
-        self.assertFalse(self.tree.applies("cash_to_assets", "corporate"))
-
-    def test_rejected_proposal_is_unmapped(self):
-        bad = dict(GOOD_PROPOSAL, formulas=["total_assets ** 2"])
-        llm = ScriptedLlm(MetricChoices(choices=[MetricChoice(subquery_id="q1", proposal=bad)]))
-        mappings, tree = self.run_map(make_plan(sq(ticker="VJC", year=2023, metric_text="zzz")), llm)
-        self.assertEqual(mappings, (MetricMapping("q1", None, "unmapped"),))
-        self.assertIs(tree, self.tree)
-
     def test_bank_template_used_for_bank_ticker(self):
         llm = ScriptedLlm(MetricChoices(choices=[MetricChoice(subquery_id="q1", node_id="loan_to_deposit")]))
         mappings, _ = self.run_map(make_plan(sq(ticker="ACB", year=2023, metric_text="zzz")), llm)
         self.assertEqual(mappings, (MetricMapping("q1", "loan_to_deposit", "llm"),))
+
+    def test_plan_id_maps_by_catalog(self):
+        mappings, _ = self.run_map(make_plan(sq(ticker="VJC", year=2023, metric="net_revenue")), FailLlm())
+        self.assertEqual(mappings, (MetricMapping("q1", "net_revenue", "catalog"),))
+
+    def test_metric_text_maps_by_alias(self):
+        mappings, _ = self.run_map(
+            make_plan(sq(ticker="VJC", year=2023, metric=None, metric_text="doanh thu")), FailLlm())
+        self.assertEqual(mappings, (MetricMapping("q1", "net_revenue", "alias"),))
+
+    def test_f11_bank_inventory_is_inapplicable(self):
+        mappings, _ = self.run_map(
+            make_plan(sq(ticker="ACB", year=2023, metric_text="hàng tồn kho")), FailLlm())
+        self.assertEqual(mappings, (MetricMapping("q1", None, "inapplicable"),))
+
+    def test_f11_bank_parent_share_is_inapplicable(self):
+        mappings, _ = self.run_map(make_plan(sq(
+            ticker="ACB", year=2023, metric_text="lợi nhuận sau thuế thuộc cổ đông công ty mẹ")), FailLlm())
+        self.assertEqual(mappings, (MetricMapping("q1", None, "inapplicable"),))
+
+    def test_f11_inapplicable_id_not_rescued_by_text(self):
+        mappings, _ = self.run_map(make_plan(sq(
+            ticker="ACB", year=2023, metric="inventories", metric_text="lợi nhuận sau thuế")), FailLlm())
+        self.assertEqual(mappings, (MetricMapping("q1", None, "inapplicable"),))
+
+    def test_unrecognized_reaches_llm(self):
+        llm = ScriptedLlm(MetricChoices(choices=[MetricChoice(subquery_id="q1", node_id="total_assets")]))
+        mappings, _ = self.run_map(
+            make_plan(sq(ticker="VJC", year=2023, metric_text="chỉ tiêu lạ")), llm)
+        self.assertEqual(mappings, (MetricMapping("q1", "total_assets", "llm"),))
+        self.assertEqual(len(llm.prompts), 1)
+        llm = ScriptedLlm(MetricChoices(choices=[MetricChoice(subquery_id="q1", node_id="not_a_node")]))
+        mappings, _ = self.run_map(
+            make_plan(sq(ticker="VJC", year=2023, metric_text="chỉ tiêu lạ")), llm)
+        self.assertEqual(mappings, (MetricMapping("q1", None, "unmapped"),))
+
+    def test_f8_no_proposal_and_tree_unchanged(self):
+        how = typing.get_args(MetricMapping.__dataclass_fields__["how"].type) or             typing.get_args(typing.get_type_hints(MetricMapping)["how"])
+        self.assertNotIn("proposal", how)
+        self.assertIn("inapplicable", how)
+        self.assertNotIn("proposal", MetricChoice.model_fields)
+        _, tree = self.run_map(make_plan(sq(ticker="VJC", year=2023, metric="net_revenue")), FailLlm())
+        self.assertIs(tree, self.layer.tree)
 
 
 if __name__ == "__main__":

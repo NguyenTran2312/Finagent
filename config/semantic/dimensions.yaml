@@ -1,0 +1,9 @@
+scopes:
+  consolidated: {label_vi: Báo cáo hợp nhất, aliases: [hợp nhất]}
+  separate:     {label_vi: Báo cáo riêng,    aliases: [riêng lẻ, báo cáo riêng, công ty mẹ]}
+periods:
+  annual:
+    words:   [năm, cả, trọn, tài, chính, fy, full, fiscal, year, annual]   # today's _ANNUAL_WORDS
+    phrases: [12 tháng, cuối năm]                                          # today's _TWELVE_MONTHS, _END_OF_YEAR
+    explicit: [cả năm, trọn năm, năm tài chính, 12 tháng, cuối năm, fy, full year, fiscal year, annual]
+  fiscal_year_end_dates: true     # a date equal to the verified fiscal year-end is the annual closing

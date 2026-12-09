@@ -30,9 +30,9 @@ _LEAF_FILES: dict[str, Template] = {
 _DERIVED_FILE = "derived.yaml"
 _LEAF_REQUIRED = {"id", "label_vi", "aliases", "statement_kind", "codes", "period_kind",
                   "source", "dimension"}
-_LEAF_OPTIONAL = {"parent", "template"}
+_LEAF_OPTIONAL = {"parent", "template", "description", "scope_aliases"}
 _DERIVED_REQUIRED = {"id", "label_vi", "aliases", "templates", "dimension", "formulas"}
-_DERIVED_OPTIONAL = {"display", "expected_range"}
+_DERIVED_OPTIONAL = {"display", "expected_range", "description", "scope_aliases"}
 
 
 class TreeError(ValueError):
@@ -57,6 +57,8 @@ class LeafDef:
     source: Literal["statement", "notes"]
     dimension: Dimension
     parent: str | None = None
+    description: str | None = None
+    scope_aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,8 @@ class DerivedDef:
     display: str | None
     formulas: tuple[Formula, ...]
     expected_range: tuple[Decimal, Decimal] | None
+    description: str | None = None
+    scope_aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,31 @@ def _str_list(value: Any, file: str, node_id: str, key: str, *, allow_empty: boo
     if not value and not allow_empty:
         raise TreeError(file, node_id, f"{key} must not be empty")
     return tuple(value)
+
+
+def _parse_description(entry: Mapping, file: str, node_id: str) -> str | None:
+    if "description" not in entry:
+        return None
+    value = entry["description"]
+    if not isinstance(value, str) or not value.strip():
+        raise TreeError(file, node_id, "description must be a non-empty string")
+    return value
+
+
+def _parse_scope_aliases(entry: Mapping, file: str,
+                         node_id: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if "scope_aliases" not in entry:
+        return ()
+    value = entry["scope_aliases"]
+    if not isinstance(value, Mapping) or not value:
+        raise TreeError(file, node_id, "scope_aliases must be a non-empty mapping of scope to aliases")
+    out = []
+    for scope, aliases in value.items():
+        if not isinstance(scope, str) or not scope.strip():
+            raise TreeError(file, node_id, "scope_aliases keys must be non-empty strings")
+        out.append((scope, _str_list(aliases, file, node_id, f"scope_aliases[{scope}]",
+                                     allow_empty=False)))
+    return tuple(out)
 
 
 def _enum(cls: type, value: Any, file: str, node_id: str, key: str):
@@ -131,6 +160,8 @@ def _parse_leaf(entry: Any, template: Template, file: str) -> LeafDef:
         statement_kind=_enum(StatementKind, entry["statement_kind"], file, node_id, "statement_kind"),
         codes=codes, period_kind=entry["period_kind"], source=entry["source"],
         dimension=_enum(Dimension, entry["dimension"], file, node_id, "dimension"), parent=parent,
+        description=_parse_description(entry, file, node_id),
+        scope_aliases=_parse_scope_aliases(entry, file, node_id),
     )
 
 
@@ -172,6 +203,8 @@ def _parse_derived(entry: Any, file: str) -> DerivedDef:
         dimension=_enum(Dimension, entry["dimension"], file, node_id, "dimension"),
         display=display, formulas=tuple(formulas),
         expected_range=_parse_range(entry.get("expected_range"), file, node_id),
+        description=_parse_description(entry, file, node_id),
+        scope_aliases=_parse_scope_aliases(entry, file, node_id),
     )
 
 
@@ -267,7 +300,8 @@ class MetricTree:
             nodes = [(f("leaf", template, d.id), d) for d in leaves if d.template == template]
             nodes += [(f("derived", n.id), n) for n in derived if template in n.templates]
             for file, node in nodes:
-                for alias in node.aliases:
+                scoped = (a for _, group in node.scope_aliases for a in group)
+                for alias in (*node.aliases, *scoped):
                     key = fold_text(alias)
                     if not key or key in owners:
                         raise TreeError(file, node.id, f"duplicate alias {alias!r}")

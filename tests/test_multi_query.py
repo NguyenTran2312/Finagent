@@ -8,7 +8,6 @@ from langchain_core.documents import Document
 
 from config.settings import ParaphraseSettings
 from src.query_paraphrase.entities import EntityRegistry
-from src.query_paraphrase.metric_catalog import METRIC_CATALOG
 from src.query_paraphrase.paraphraser import QueryParaphraser
 from src.query_paraphrase.schemas import ParaphraseResult, QueryPlan, ValidationIssue
 from src.retrieval.bm25 import build_bm25
@@ -16,15 +15,18 @@ from src.retrieval.hybrid import build_hybrid_retriever
 from src.retrieval.multi_query import (EvidenceGroup, RetrievalPolicy, SupplementalEvidence,
                                        overall_status, retrieve_subqueries)
 from src.retrieval.reranker import build_reranked_retriever
+from src.semantic import default_layer
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = EntityRegistry.from_csv(ROOT / "data" / "code_stock.csv")
 SETTINGS = ParaphraseSettings()
-LABELS = {metric.id: metric.label_vi for metric in METRIC_CATALOG.values()}
+LABELS = {term.id: term.labels[0] for term in default_layer().metric_vocabulary()}
+# sq() search text of metric="net_revenue": its tree label (LABELS), as in the retriever calls.
+REVENUE = "Doanh thu thuần về bán hàng và cung cấp dịch vụ"
 SCOPE_TEXT = {"consolidated": "báo cáo hợp nhất", "separate": "báo cáo riêng", None: None}
 
 
-def sq(sid="q1", *, ticker="VJC", year=2022, metric="revenue", scope=None, period=None,
+def sq(sid="q1", *, ticker="VJC", year=2022, metric="net_revenue", scope=None, period=None,
        unit=None, types=None):
     parts = (LABELS.get(metric), ticker, year, period, SCOPE_TEXT[scope], unit)
     text = " ".join(str(part) for part in parts if part) or "Thông tin tài chính"
@@ -153,8 +155,8 @@ class PrimaryPassTests(unittest.TestCase):
                                        "description": None}])
         groups = retrieve_subqueries(result, retriever, policy=RetrievalPolicy())
         self.assertEqual(retriever.calls, [
-            mapping("Doanh thu VJC 2022", "consolidated", years=(2022,)),
-            mapping("Doanh thu VJC 2023", "consolidated", years=(2023,))])
+            mapping(f"{REVENUE} VJC 2022", "consolidated", years=(2022,)),
+            mapping(f"{REVENUE} VJC 2023", "consolidated", years=(2023,))])
         for call in retriever.calls:
             self.assertEqual(set(call), {"question", "metadata_filters"})
         self.assertEqual([g.subquery.id for g in groups], ["q1", "q2"])
@@ -179,7 +181,7 @@ class PrimaryPassTests(unittest.TestCase):
 
     def test_missing_ticker_and_year_are_unrestricted(self):
         retriever = FakeRetriever(lambda call: [doc("x")])
-        retrieve_subqueries(valid(sq(ticker=None, year=None, metric="revenue")), retriever,
+        retrieve_subqueries(valid(sq(ticker=None, year=None, metric="net_revenue")), retriever,
                             policy=RetrievalPolicy(notes_fallback=False))
         self.assertEqual(retriever.calls[0]["metadata_filters"],
                          {"tickers": [], "years": [], "scopes": ["consolidated"]})
@@ -212,7 +214,7 @@ class SupplementalPassTests(unittest.TestCase):
         note = doc("note")
         retriever = FakeRetriever(lambda call: [note])
         group, = retrieve_subqueries(valid(sq(types=["explanations"])), retriever)
-        self.assertEqual(retriever.calls, [mapping("Doanh thu VJC 2022", "explanations")])
+        self.assertEqual(retriever.calls, [mapping(f"{REVENUE} VJC 2022", "explanations")])
         self.assertEqual(group.primary_evidence, [])
         self.assertIsNone(group.primary_filters)
         item, = group.supplemental
@@ -260,8 +262,8 @@ class SupplementalPassTests(unittest.TestCase):
         retriever = FakeRetriever(lambda call: [note] if call["metadata_filters"]["scopes"] ==
                                   ["explanations"] else [])
         group, = retrieve_subqueries(valid(sq()), retriever, policy=RetrievalPolicy())
-        self.assertEqual(retriever.calls, [mapping("Doanh thu VJC 2022", "consolidated"),
-                                           mapping("Doanh thu VJC 2022", "explanations")])
+        self.assertEqual(retriever.calls, [mapping(f"{REVENUE} VJC 2022", "consolidated"),
+                                           mapping(f"{REVENUE} VJC 2022", "explanations")])
         self.assertEqual(group.primary_evidence, [])
         item, = group.supplemental
         self.assertEqual((item.source, item.status, item.documents), ("fallback", "ok", [note]))
@@ -593,9 +595,9 @@ class EndToEndTests(unittest.TestCase):
 
         question = "Doanh thu và lợi nhuận sau thuế của VJC và HPG năm 2022"
         payload = plan(question,
-                       sq("q1", ticker="VJC", year=2022, metric="revenue"),
+                       sq("q1", ticker="VJC", year=2022, metric="net_revenue"),
                        sq("q2", ticker="VJC", year=2022, metric="profit_after_tax"),
-                       sq("q3", ticker="HPG", year=2022, metric="revenue"),
+                       sq("q3", ticker="HPG", year=2022, metric="net_revenue"),
                        sq("q4", ticker="HPG", year=2022, metric="profit_after_tax"),
                        operation="lookup")
         paraphraser, retriever, dense, _, _ = self.build(payload)

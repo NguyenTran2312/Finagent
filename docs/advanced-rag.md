@@ -76,8 +76,11 @@ fields, gold answers included, never reach the system.
 
 Each run writes `OUT.manifest.json` next to the output file. It records:
 
+- the manifest version (`manifest_version`, currently 3);
 - the system and its full config;
 - the LLM provider, model, timeout, retries, temperature and seed, plus any prices;
+- the planner settings (`paraphrase`): the effective `ParaphraseSettings`, i.e. the
+  `FINAGENT_PARAPHRASE_*` values resolved once at start;
 - the git commit and whether tracked files were modified;
 - the SHA-256 of the question file;
 - the corpus database's path, size and mtime;
@@ -90,10 +93,85 @@ The corpus and the BM25 pickle are identified by size and mtime rather than hash
 they are several GB. Every record carries `manifest_id`, the SHA-256 of that manifest.
 
 A non-empty output file is refused unless `--resume` is given. `--resume` continues only when the
-current manifest equals the saved one, so another system, model, sampling setting, commit or
-question file is refused. Every record must also carry the same `manifest_id`, and ids must not
-repeat. A final line left incomplete by an interruption is removed and reported on stderr; any
-other malformed line is an error. Records are flushed and fsynced one at a time.
+current manifest equals the saved one, so another system, model, sampling setting, planner setting,
+commit or question file is refused. Every record must also carry the same `manifest_id`, and ids
+must not repeat. A final line left incomplete by an interruption is removed and reported on stderr;
+any other malformed line is an error. Records are flushed and fsynced one at a time.
+
+### Planner provenance (manifest version 3)
+
+- **What is recorded.** `run_experiment.py` resolves the planner settings once, before anything is
+  written, records them as `paraphrase` in the manifest, and gives that same configuration to the
+  agent's paraphraser. A later change of `FINAGENT_PARAPHRASE_*` cannot reach a running experiment,
+  and a changed setting gives another `manifest_id`. An invalid value stops the run before any
+  output is written.
+- **Planner contract.** Recorded planner settings are read by one function,
+  `config.settings.recorded_paraphrase_settings`, at both boundaries that read them: runtime binding
+  and scoring. The `paraphrase` entry must be a mapping with exactly the `ParaphraseSettings` fields
+  (none missing, none unknown), each of its exact type (`true` is not an integer, `8.0` is not 8,
+  `1` is not `true`) and within its bounds. Nothing is filled from defaults or coerced.
+- **Python API.** A runner is provenance-bound when it is opened with its manifest:
+  `open_runner(system, ..., manifest=manifest)`. The paraphraser then gets the manifest's planner
+  settings, and every record carries the manifest's id. Before the LLM client or the agent is
+  built, `open_runner` refuses (ValueError):
+  - a manifest that is not version 3, or whose `paraphrase` settings break the planner contract;
+  - a manifest that does not describe this runner: its `system`, its `config` (the runner's
+    `experiment_config(system)`), its `llm.model` and its `semantic.fingerprint` must equal the
+    runner's, compared as canonical JSON (so `false` is not `0`, and a missing or extra config field
+    differs). An Advanced RAG manifest cannot bind an Agentic RAG runner, or the reverse;
+  - a manifest without `llm.temperature` or `llm.seed` (null is a recorded value), or an explicit
+    `temperature` or `seed` argument, `None` included, that differs from it (canonical JSON, so `0`
+    is not `0.0`). An omitted argument takes the manifest's value, so the LLM client always samples
+    as the manifest records;
+  - `paraphrase_settings` that are not `ParaphraseSettings` of canonical types, or that differ from
+    the manifest's;
+  - a `manifest_id` that is not the manifest's id;
+  - a `manifest_id` without its `manifest`.
+
+  Without `manifest` and `manifest_id`, the runner is standalone and exploratory: it uses the given
+  `paraphrase_settings` or resolves them from the environment at that moment. `ExperimentRunner`
+  constructed directly is not checked.
+- **Legacy resume.** `--resume` refuses an output whose manifest has another version (for example a
+  version-2 manifest, which has no planner settings) before comparing manifests. Continue such a run's
+  questions in a new `--out`.
+- **Scoring.** `score_experiment.py` accepts manifest versions 1–3 and refuses any other version, or
+  a version-3 manifest whose planner settings break the planner contract. A version-3 manifest must
+  record the run's `system`, `llm.model` and `config`; every record's `system`, `model` and `config`
+  must equal them (canonical JSON). Version 1–2 manifests are checked the same way for the fields
+  they record. A single historical run (version 1 or 2, or no manifest) is otherwise scored as
+  before. The scorer imports `config.settings` for the planner contract. Two or more runs, a paired comparison or repeated runs, are a
+  controlled comparison:
+  - they must have one manifest version (a version-3 run is not compared with a version-2 run, or
+    with a run without a manifest);
+  - version-3 runs must have identical planner settings;
+  - runs without planner provenance compare only as exploratory runs; official ones are refused,
+    so they never form an official controlled comparison.
+
+  The report and `summary.json` show each run's `manifest_version`; `summary.json` also shows its
+  planner settings. Advanced RAG and Agentic RAG manifests still differ only in `system` and
+  `config`.
+
+### Semantic fingerprint, official runs and per-stage tokens
+
+- **Fingerprint.** The manifest has `semantic: {fingerprint, version, vocabulary_chars}`, computed
+  from the effective semantic definitions (metrics, scopes, fiscal year-ends, entities, templates;
+  see `docs/semantic-layer.md`). Every record carries `semantic_fingerprint`. Because `manifest_id`
+  hashes the manifest, `--resume` refuses a changed fingerprint. The scorer refuses to combine files
+  with different fingerprints (no override); records that predate the field are scored only when
+  none of the files used together has it, and the report then says "semantic identity not recorded".
+- **`--official`.** `run_experiment.py --official` refuses to start unless git is available, `HEAD`
+  resolves and `git status --porcelain --untracked-files=all` is empty. The manifest's `code` entry is
+  `{commit, dirty, untracked, official}`. Runs without the flag are exploratory. The scorer labels a
+  consistency or paired result "official" only when every run used is official, at one commit, with
+  one fingerprint.
+- **Per-stage tokens.** Each record's telemetry has `tokens_by_stage`: for each reply schema,
+  `{calls, input_tokens, output_tokens, complete}`, summed over the question's calls. Missing usage
+  stays missing. The scorer reports planner (`QueryPlan`) input tokens per question and per-schema
+  aggregates. Prompt size is measured, not optimized.
+- **Comparability.** The planner now sees the full metric vocabulary and the validator recognizes many
+  more terms, so pilot results from before the semantic layer are not comparable with later results
+  (spec section 9). Re-run the baseline for both systems; the first official run is the per-stage
+  token baseline.
 
 From Python:
 

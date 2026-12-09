@@ -94,6 +94,8 @@
   label_vi: Lợi nhuận sau thuế
   aliases: [lnst, lợi nhuận sau thuế, lợi nhuận sau thuế tndn,
             lợi nhuận sau thuế thu nhập doanh nghiệp]
+  scope_aliases:
+    consolidated: [lnst hợp nhất, lợi nhuận sau thuế hợp nhất]
   statement_kind: income_statement
   codes: []
   period_kind: flow
