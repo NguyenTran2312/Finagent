@@ -1,6 +1,7 @@
 import os
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import yaml
@@ -104,3 +105,91 @@ def recorded_paraphrase_settings(value: Any) -> ParaphraseSettings:
         return ParaphraseSettings.model_validate(dict(value), strict=True)
     except ValidationError as error:
         raise ValueError(f"invalid planner settings: {error}") from error
+
+
+class OrchestratorConfig(BaseModel):
+    """The orchestrator of an adaptive arm (spec §9.1, §10.5). No defaults: ``load_orchestrator_config``
+    supplies them, and a recorded block carries every field."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    policy: Literal["python_default", "llm"]
+    max_replans: StrictInt = Field(ge=0)  # Q_r
+    max_reasks: StrictInt = Field(ge=0, le=1)  # §5.5
+
+
+ORCHESTRATOR_POLICIES: Mapping[str, str] = MappingProxyType(
+    {"fixed_adaptive_rag": "python_default", "dynamic_agentic_rag": "llm"})
+UNORCHESTRATED_SYSTEMS = ("advanced_rag", "agentic_rag")
+_KNOWN_SYSTEMS = UNORCHESTRATED_SYSTEMS + tuple(ORCHESTRATOR_POLICIES)
+
+
+def _orchestrated(system: Any) -> bool:
+    """Whether ``system`` has an orchestrator; ``ValueError`` for anything but the four systems."""
+    if not isinstance(system, str) or system not in _KNOWN_SYSTEMS:
+        raise ValueError(f"system must be one of {_KNOWN_SYSTEMS}, got {system!r}")
+    return system in ORCHESTRATOR_POLICIES
+
+
+def load_orchestrator_config(system: str, **overrides: Any) -> OrchestratorConfig | None:
+    """Resolve the orchestrator config of ``system`` at call time: defaults < environment < overrides.
+
+    The environment sets only ``max_replans`` (``FINAGENT_ORCHESTRATOR_MAX_REPLANS``). A ``policy``
+    override must be the system's own. An unorchestrated system resolves to ``None`` without reading
+    the environment, and takes no override.
+    """
+    if not _orchestrated(system):
+        if overrides:
+            raise ValueError(f"{system} has no orchestrator: overrides {sorted(overrides)} are not allowed")
+        return None
+    policy = ORCHESTRATOR_POLICIES[system]
+    if "policy" in overrides and overrides["policy"] != policy:
+        raise ValueError(f"policy of {system} must be {policy!r}, got {overrides['policy']!r}")
+    values: dict[str, Any] = {"policy": policy, "max_replans": 1, "max_reasks": 1}
+    name = "FINAGENT_ORCHESTRATOR_MAX_REPLANS"
+    if name in os.environ:
+        try:
+            values["max_replans"] = int(os.environ[name].strip())
+        except ValueError as error:
+            raise ValueError(f"{name} must be an integer: {os.environ[name]!r}") from error
+    values.update(overrides)
+    return OrchestratorConfig(**values)
+
+
+def recorded_orchestrator_config(manifest: Mapping) -> OrchestratorConfig | None:
+    """Read the ``orchestrator`` block of a run manifest strictly (spec §10.5).
+
+    ``system`` must be one of the four systems and the ``orchestrator`` key must be present. For an
+    unorchestrated system its value must be exactly ``None``. For an adaptive one it must be a mapping
+    with exactly the ``OrchestratorConfig`` fields, each of its exact type and within its bounds,
+    whose ``policy`` is the system's own: nothing is filled, coerced or ignored. Raises ``ValueError``
+    naming the problem.
+    """
+    if not isinstance(manifest, Mapping):
+        raise ValueError(f"manifest must be a mapping, not {type(manifest).__name__}")
+    if "system" not in manifest:
+        raise ValueError("manifest has no system")
+    system = manifest["system"]
+    orchestrated = _orchestrated(system)
+    if "orchestrator" not in manifest:
+        raise ValueError(f"manifest of {system} has no orchestrator entry")
+    value = manifest["orchestrator"]
+    if not orchestrated:
+        if value is not None:
+            raise ValueError(f"orchestrator of {system} must be null, got {value!r}")
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(f"orchestrator of {system} must be a mapping, not {type(value).__name__}")
+    fields = set(OrchestratorConfig.model_fields)
+    missing, unknown = sorted(fields - set(value)), sorted(set(value) - fields, key=str)
+    if missing or unknown:
+        raise ValueError(f"orchestrator must have exactly the fields {sorted(fields)}: "
+                         f"missing {missing}, unknown {unknown}")
+    try:
+        config = OrchestratorConfig.model_validate(dict(value), strict=True)
+    except ValidationError as error:
+        raise ValueError(f"invalid orchestrator: {error}") from error
+    if config.policy != ORCHESTRATOR_POLICIES[system]:
+        raise ValueError(f"orchestrator policy of {system} must be {ORCHESTRATOR_POLICIES[system]!r}, "
+                         f"got {config.policy!r}")
+    return config

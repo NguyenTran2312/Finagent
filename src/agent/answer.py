@@ -30,6 +30,8 @@ _REFUSALS = {
     "data_not_gathered": "Phép tính cần số liệu chưa được thu thập.",
     "clarify": "Câu hỏi cần làm rõ thêm.",
     "llm_unavailable": "Không gọi được mô hình ngôn ngữ, vui lòng thử lại.",
+    "evidence_omitted": "Phép tính sửa lại đã bỏ sót số liệu mà lần tính trước cần.",
+    "orchestrator_invalid": "Bộ điều phối trả về lựa chọn không hợp lệ.",
 }
 
 

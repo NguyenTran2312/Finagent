@@ -1,0 +1,21 @@
+# The build context is a fresh clone (docs/reproducibility.md). These entries only guard against a
+# context that is not one: each is a git-ignored path (see .gitignore), never a tracked file,
+# because excluding a tracked file would make the image's git tree dirty. .git is kept on purpose:
+# the run manifest records the commit from it.
+.env
+.env.*
+.venv*/
+venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.worktrees/
+.tmp*/
+tests/tmp*/
+data/.cache/
+data/caches/
+data/databases/
+data/financial_statements/
+data/chroma/
+data/indexes/
+outputs/

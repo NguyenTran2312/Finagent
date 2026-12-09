@@ -5,7 +5,7 @@ from decimal import Decimal as D
 from src.calculation.facts import FactSet
 from src.calculation.metric_tree import LeafRequest, MetricTree
 from src.calculation.units import Dimension
-from src.extraction.extractor import ExtractionResult, LeafExtractor, LocatorResult
+from src.extraction.extractor import DeferredLocate, ExtractionResult, LeafExtractor, LocatorResult
 from src.extraction.outcomes import (
     Ambiguous,
     BlankValue,
@@ -19,6 +19,7 @@ from src.extraction.outcomes import (
     UnsupportedTemplate,
 )
 from src.extraction.report_store import ReportDoc
+from src.extraction.retrieval import RankedTable
 from src.extraction.templates import TickerTemplates
 from tests.extraction_fixtures import ACB_BS_2022, InMemoryReportStore, record, row_of
 
@@ -400,6 +401,119 @@ class LeafExtractorTest(unittest.TestCase):
             self.assertIsInstance(out, Found)
             self.assertEqual(set(out.extracted.warnings),
                              {"llm_ok", "from_next_year_report:VJC24C", "primary_report_missing"})
+
+
+
+# --- S3: deferred locator ------------------------------------------------------------------------
+COGS_2023 = LeafRequest("cost_of_goods_sold", 2023, "flow")
+VARIANTS = ("VJC23C", "VJC23C1", "VJC23C2")
+
+
+class CountingRetriever:
+    mode = "fake"
+
+    def __init__(self, answers=None):
+        self.answers, self.calls = answers or {}, []
+
+    def rank(self, ticker, scope, report_year, leaf):
+        self.calls.append((ticker, scope, report_year, leaf.id))
+        return self.answers.get((report_year, leaf.id), ())
+
+
+def variant_store():
+    """Three scope variants of VJC 2023, none with an interest-expense code or a COGS row."""
+    return store_of(*((doc(d, 2023, variant=v), [is_table(d, is_rows(2023, interest=False))])
+                      for d, v in zip(VARIANTS, (None, 1, 2))))
+
+
+def ranks_first_variant():
+    table = (RankedTable("VJC23C:table:1", 1),)
+    return CountingRetriever({(2023, "interest_expense"): table, (2023, "cost_of_goods_sold"): table})
+
+
+def found_in_first_variant(views):
+    if views[0].record.doc_id == "VJC23C":
+        return read_label("- Trong đó: Chi phí lãi vay")(views)
+    return LocatorResult(None, "llm_not_present", ("llm_ok",))
+
+
+class DeferredLocatorTest(unittest.TestCase):
+    def deferred_run(self, store, requests, respond, retriever=None):
+        stub = StubLocator(respond)
+        extractor = LeafExtractor(store, tree, templates, fallback=stub, retriever=retriever)
+        return extractor, stub, extractor.extract("VJC", "consolidated", requests, defer_locator=True)
+
+    def test_deferred_location_opens_no_session_and_no_retrieval(self):  # Review Focus 3
+        store, retriever = variant_store(), ranks_first_variant()
+        extractor, stub, result = self.deferred_run(store, [INTEREST_2023], found_in_first_variant, retriever)
+        self.assertEqual(stub.calls, [])
+        sessions, ranks = store.sessions_opened, list(retriever.calls)
+        documents, tables = list(store.documents_queried), dict(store.tables_read)
+        located = extractor.locate_deferred(result.deferred[0])
+        self.assertIsInstance(located, Found)
+        self.assertEqual((store.sessions_opened, retriever.calls), (sessions, ranks))
+        self.assertEqual((store.documents_queried, dict(store.tables_read)), (documents, tables))
+        self.assertEqual(len(stub.calls), 3)
+
+    def test_deferred_snapshot_matches_the_deterministic_search(self):  # §11.8
+        inline_stub = StubLocator(found_in_first_variant)
+        LeafExtractor(variant_store(), tree, templates, fallback=inline_stub).extract(
+            "VJC", "consolidated", [INTEREST_2023])
+        inline_doc_ids = [ids[0] for *_, ids in inline_stub.calls]
+        _, _, result = self.deferred_run(variant_store(), [INTEREST_2023], found_in_first_variant)
+        (outcome,), (snap,) = result.outcomes, result.deferred
+        self.assertIsInstance(snap, DeferredLocate)
+        self.assertEqual([d.doc.doc_id for d in snap.docs], inline_doc_ids)
+        self.assertEqual([d.doc.scope_variant for d in snap.docs], [None, 1, 2])
+        self.assertEqual((snap.ticker, snap.scope, snap.request, snap.role, snap.documents),
+                         ("VJC", "consolidated", INTEREST_2023, "primary", 3))
+        self.assertIs(snap.deterministic, outcome)
+        self.assertEqual((type(outcome), outcome.reason), (NotFound, "no_row"))
+        self.assertEqual((snap.job.leaf.id, snap.job.request), ("interest_expense", INTEREST_2023))
+
+        with self.subTest("the next-year source when the primary report is missing"):
+            only_next = store_of((doc("VJC24C", 2024), [is_table("VJC24C", is_rows(2024, interest=False))]))
+            _, _, result = self.deferred_run(only_next, [INTEREST_2023], found_in_first_variant)
+            (snap,) = result.deferred
+            self.assertEqual((snap.role, [d.doc.doc_id for d in snap.docs]), ("fallback", ["VJC24C"]))
+
+    def test_deferred_locate_equals_inline_outcome_and_invocations(self):  # §11.8
+        requests = [INTEREST_2023, COGS_2023, NET_REVENUE_2023]
+        inline_retriever, inline_locator = ranks_first_variant(), StubLocator(found_in_first_variant)
+        inline_outcomes = LeafExtractor(variant_store(), tree, templates, fallback=inline_locator,
+                                        retriever=inline_retriever).extract("VJC", "consolidated", requests).outcomes
+        deferred_retriever = ranks_first_variant()
+        extractor, deferred_locator, result = self.deferred_run(variant_store(), requests, found_in_first_variant,
+                                                                deferred_retriever)
+        self.assertEqual([s.request for s in result.deferred], [INTEREST_2023, COGS_2023])
+        located = {s.request: extractor.locate_deferred(s) for s in result.deferred}
+        deferred_outcomes = tuple(located.get(o.request, o) for o in result.outcomes)
+        self.assertEqual(deferred_outcomes, inline_outcomes)
+        self.assertIsInstance(deferred_outcomes[0], Found)
+        self.assertIn("not_in_variant:VJC23C1", deferred_outcomes[0].extracted.warnings)
+        self.assertEqual(deferred_locator.calls, inline_locator.calls)
+        self.assertEqual(deferred_retriever.calls, inline_retriever.calls)
+
+    def test_inline_mode_is_the_default_and_unchanged(self):
+        self.assertEqual(dataclasses.fields(ExtractionResult)[-1].name, "deferred")
+        self.assertEqual(ExtractionResult("VJC", "consolidated", ()).deferred, ())
+        stub = StubLocator(found_in_first_variant)
+        result = LeafExtractor(variant_store(), tree, templates, fallback=stub).extract(
+            "VJC", "consolidated", [INTEREST_2023])
+        self.assertEqual((result.deferred, len(stub.calls)), ((), 3))
+        self.assertIsInstance(result.outcomes[0], Found)
+
+    def test_only_a_locatable_not_found_is_deferred(self):
+        with self.subTest("no locator"):
+            result = LeafExtractor(variant_store(), tree, templates).extract(
+                "VJC", "consolidated", [INTEREST_2023], defer_locator=True)
+            self.assertEqual((type(result.outcomes[0]), result.deferred), (NotFound, ()))
+        with self.subTest("Found, ReportMissing and Ambiguous are never deferred"):
+            unparsed = store_of((doc("VJC23C", 2023), [is_table("VJC23C", is_rows(2023, "1.234.567 (*)"))]))
+            for store, request in ((default_store(), INTEREST_2023), (variant_store(), LeafRequest(
+                    "interest_expense", 2019, "flow")), (unparsed, INTEREST_2023)):
+                _, stub, result = self.deferred_run(store, [request], found_in_first_variant)
+                self.assertEqual((result.deferred, stub.calls), ((), []))
 
 
 if __name__ == "__main__":

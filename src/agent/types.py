@@ -33,6 +33,7 @@ class LeafLog:
     page: int | None
     row_label: str | None
     tool: Literal["extractor", "locator", "locator_skipped"]
+    warnings: tuple[str, ...] = ()  # Found: extracted.warnings; NotFound: its warnings; else ()
 
 
 RETRIEVER_MODES = ("none", "bm25", "hybrid", "hybrid_rerank")
@@ -79,3 +80,4 @@ class AgentRun:
     llm_calls: int
     seconds: float
     evidence: tuple[LeafLog, ...] = ()  # every leaf outcome gathered during the run, in order
+    orchestration: Mapping[str, object] | None = None  # adaptive arms only: the P7 orchestration record

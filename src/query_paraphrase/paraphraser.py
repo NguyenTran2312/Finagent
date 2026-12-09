@@ -15,7 +15,8 @@ from src.query_paraphrase.entities import EntityRegistry
 from src.query_paraphrase.prompts import build_paraphrase_prompt
 from src.query_paraphrase.schemas import (ParaphraseResult, QATurn, QueryPlan, SemanticReview,
                                           ValidationIssue)
-from src.query_paraphrase.validator import _check_text, prepare_history, validate_plan
+from src.query_paraphrase.validator import (AcceptedContext, _check_text, accepted_context,
+                                            prepare_history, validate_plan)
 from src.semantic import SemanticLayer, default_layer
 
 DEFAULT_PROVIDER_ERRORS = (TimeoutError, ConnectionError)
@@ -100,6 +101,12 @@ class QueryParaphraser:
         if result.status != "valid" or self._reviewer is None:
             return result
         return self._review(question, history, result)
+
+    def accepted_context(self, question: str, qa_history, plan: QueryPlan) -> AcceptedContext | None:
+        """The context the validator accepts for ``plan`` (spec S6), with this paraphraser's own
+        registry, settings and layer; None unless ``plan`` validates. No LLM or reviewer call."""
+        return accepted_context(plan, question, qa_history, registry=self._registry,
+                                settings=self._settings, semantic=self._semantic)
 
     def _review(self, question: str, history: list[tuple[int, QATurn]],
                 result: ParaphraseResult):

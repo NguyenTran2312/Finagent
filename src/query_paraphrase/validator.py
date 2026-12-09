@@ -15,6 +15,8 @@ filled ticker is then checked like any other, and a valid plan carries it.
 import re
 import unicodedata
 from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 
 from pydantic import BaseModel, ValidationError
 
@@ -466,7 +468,7 @@ def _subquery_issues(plan, question, facts, history, registry, semantic, *, stat
         if (len(stated) > 1 and not stated <= taken) or later - taken:
             issues.append(_issue(CLARIFY, "ambiguous_context", f"{key} inherited from turn "
                                  f"{index} has several plausible antecedents in history"))
-    return issues
+    return issues, inherited
 
 
 def _period_context_issues(plan, question, facts, history, registry, semantic, *,
@@ -638,28 +640,67 @@ def validate_plan(raw, question: str, qa_history: list[QATurn] | None = None, *,
     ``needs_clarification``. ``semantic`` supplies metric ids, metric terms and scopes; None
     means the process-cached default layer. Entities still come from ``registry``.
     """
+    return _validated(raw, question, qa_history, registry=registry, settings=settings,
+                      semantic=semantic)[0]
+
+
+@dataclass(frozen=True)
+class AcceptedContext:
+    """What the validator accepted for a ``valid`` plan (spec S6), read-only.
+
+    ``facts``: the constraints ``_facts`` recognized in the question (keys ``ticker``,
+    ``ticker_support``, ``year``, ``metric``, ``scope``, ``period``, ``unit``). ``inherited``:
+    ``(fact, turn) -> labels`` taken from history through accepted context references, exactly
+    as ``_subquery_issues`` builds it. Labels keep their validator types (years are ints).
+    """
+    facts: Mapping[str, frozenset]
+    inherited: Mapping[tuple[str, int], frozenset]
+
+
+def accepted_context(raw, question: str, qa_history: list[QATurn] | None = None, *,
+                     registry: EntityRegistry, settings: ParaphraseSettings,
+                     semantic: SemanticLayer | None = None) -> AcceptedContext | None:
+    """The context ``validate_plan`` accepted for ``raw``; None unless the result is ``valid``.
+
+    It runs the same validation and adds no rule. Caller errors raise as in validate_plan.
+    """
+    result, facts, inherited = _validated(raw, question, qa_history, registry=registry,
+                                          settings=settings, semantic=semantic)
+    if result.status != "valid":
+        return None
+    return AcceptedContext(
+        facts=MappingProxyType({key: frozenset(labels) for key, labels in facts.items()}),
+        inherited=MappingProxyType({key: frozenset(labels) for key, labels in inherited.items()}))
+
+
+def _validated(raw, question: str, qa_history: list[QATurn] | None = None, *,
+               registry: EntityRegistry, settings: ParaphraseSettings,
+               semantic: SemanticLayer | None = None):
+    """``(result, facts, inherited)``: validate_plan's result, the question's ``_facts`` (None
+    when validation stopped before computing them) and the inherited map ({} likewise)."""
     semantic = semantic if semantic is not None else default_layer()
     _check_text(question, "question", settings.max_input_chars)
     history = dict(prepare_history(qa_history, settings))
     plan, issues = _parse(raw)
     if plan is None:
-        return _result(issues)
+        return _result(issues), None, {}
     plan = _fill_tickers(plan, registry)
     if issues := _structure_issues(plan, question, settings):
-        return _result(issues)
+        return _result(issues), None, {}
     facts = _facts(question, registry, semantic)
     pairs, issues = _input_issues(question, facts, registry, semantic)
     if issues:
-        return _result(issues)
+        return _result(issues), facts, {}
     scope_issues = _scope_conflict_issues(plan, question, semantic)
     if blockers := [issue for issue in scope_issues if issue[0] == CLARIFY]:
-        return _result(blockers)  # the question contradicts itself; no plan can resolve it
+        return _result(blockers), facts, {}  # the question contradicts itself; no plan can resolve it
     states_period = _states_period(question, facts, semantic)
-    issues = (_subquery_issues(plan, question, facts, history, registry, semantic,
-                               states_period=states_period)
+    subquery_issues, inherited = _subquery_issues(plan, question, facts, history, registry,
+                                                  semantic, states_period=states_period)
+    issues = (subquery_issues
               + _period_context_issues(plan, question, facts, history, registry, semantic,
                                        states_period=states_period)
               + scope_issues
               + _coverage_issues(plan, facts, pairs) + _operation_issues(plan, question, facts)
               + _mention_issues(plan, question, registry) + _document_type_issues(plan, question))
-    return _result(issues, plan)
+    return _result(issues, plan), facts, inherited

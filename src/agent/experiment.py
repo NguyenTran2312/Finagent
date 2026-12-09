@@ -29,12 +29,15 @@ from pathlib import Path
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from config.settings import ORCHESTRATOR_POLICIES, OrchestratorConfig
 from src.agent.answer import format_value
 from src.agent.llm import DEFAULT_MODEL, CountingLlm, StructuredLlm
 from src.agent.types import AgentConfig, AgentRun
 from src.extraction.retrieval import RankedTable, TableRetriever
 
 SYSTEMS = ("advanced_rag", "agentic_rag")
+ADAPTIVE_SYSTEMS = ("fixed_adaptive_rag", "dynamic_agentic_rag")  # orchestrated: config.settings
+ALL_SYSTEMS = SYSTEMS + ADAPTIVE_SYSTEMS
 ADAPTIVE_FIELDS = ("max_plan_repairs", "max_repairs", "max_gather_rounds")
 _LOG = logging.getLogger(__name__)
 
@@ -44,12 +47,14 @@ _SHARED = AgentConfig(retriever_mode="hybrid_rerank", locator_enabled=True, max_
 _ADAPTIVE: dict[str, dict[str, int]] = {
     "advanced_rag": {"max_plan_repairs": 0, "max_repairs": 0, "max_gather_rounds": 0},
     "agentic_rag": {"max_plan_repairs": 1, "max_repairs": 3, "max_gather_rounds": 2},
+    "fixed_adaptive_rag": {"max_plan_repairs": 1, "max_repairs": 3, "max_gather_rounds": 2},
+    "dynamic_agentic_rag": {"max_plan_repairs": 1, "max_repairs": 3, "max_gather_rounds": 2},
 }
 
 
 def experiment_config(system: str) -> AgentConfig:
     if system not in _ADAPTIVE:
-        raise ValueError(f"system must be one of {SYSTEMS}, got {system!r}")
+        raise ValueError(f"system must be one of {ALL_SYSTEMS}, got {system!r}")
     return dataclasses.replace(_SHARED, **_ADAPTIVE[system])
 
 
@@ -66,8 +71,10 @@ class StageCounter:
 
     With ``usage`` it also attributes provider-reported tokens to the schema, from TokenUsage
     snapshots taken around each call (a runner calls the LLM sequentially). ``tokens`` maps the
-    schema to running sums ``[calls, input, output, reported, unreported, errors]``; nothing is
-    kept per call and missing usage is never estimated.
+    schema to running sums ``[calls, input, output, reported, unreported, errors]``; missing usage is
+    never estimated. ``call_log`` keeps one row per call (plan P14): ``schema``, ``input_tokens``,
+    ``output_tokens`` (None without ``usage``) and ``complete`` (no response without usage and no
+    error, as in ``_tokens_by_stage``; False without ``usage``).
     """
 
     def __init__(self, inner: StructuredLlm, usage: TokenUsage | None = None):
@@ -75,6 +82,7 @@ class StageCounter:
         self._usage = usage
         self.counts: Counter[str] = Counter()
         self.tokens: dict[str, list[int]] = {}
+        self.call_log: list[dict[str, object]] = []
 
     def __call__(self, prompt, schema):
         name = schema.__name__
@@ -85,9 +93,16 @@ class StageCounter:
         finally:
             row = self.tokens.setdefault(name, [0] * 6)
             row[0] += 1
+            entry: dict[str, object] = {"schema": name, "input_tokens": None, "output_tokens": None,
+                                        "complete": False}
             if before is not None:
-                for index, (after_value, before_value) in enumerate(zip(self._usage.snapshot(), before), 1):
-                    row[index] += after_value - before_value
+                delta = [after_value - before_value
+                         for after_value, before_value in zip(self._usage.snapshot(), before)]
+                for index, value in enumerate(delta, 1):
+                    row[index] += value
+                entry.update(input_tokens=delta[0], output_tokens=delta[1],
+                             complete=delta[3] == 0 and delta[4] == 0)
+            self.call_log.append(entry)
 
 
 class RetrievalCounter:
@@ -219,10 +234,14 @@ def run_record(run: AgentRun, *, question_id, question: str, system: str, config
     """JSON-serializable record of one run. Nothing here is computed from ground truth.
 
     ``retrieval``: the run's retriever calls with their ranked chunk ids (RetrievalCounter.log).
+
+    An adaptive run (``run.orchestration`` set) also gets ``orchestration`` (plan P7), and plan P8a:
+    gather rounds are its ``gather`` actions, and attempts are its distinct SolutionDraft numbers, each
+    with the outcome and problems of that draft's last execution (re-runs keep the draft's number).
     """
     solves = [e.data for e in run.events if e.kind == "solve"]
     gathers = [e for e in run.events if e.kind == "gather"]
-    return {
+    record = {
         "id": question_id,
         "system": system,
         "model": model,
@@ -252,12 +271,27 @@ def run_record(run: AgentRun, *, question_id, question: str, system: str, config
                       "solver_gather_rounds": max(len(gathers) - 1, 0),
                       "tokens": tokens},
     }
+    if run.orchestration is None:  # Advanced and legacy: unchanged
+        return record
+    orchestration = json.loads(json.dumps(run.orchestration, allow_nan=False))  # plain JSON data
+    last: dict[int, Mapping[str, object]] = {}  # each SolutionDraft number's last execution (P8)
+    for data in solves:
+        last[data["number"]] = data
+    record["calculation"]["attempts"] = len(last)
+    record["verification"]["attempts"] = [{"number": number, "outcome": data["outcome"],
+                                           "problems": list(data["problems"])}
+                                          for number, data in sorted(last.items())]
+    record["telemetry"]["solver_gather_rounds"] = orchestration["used"]["gathers"]
+    record["orchestration"] = orchestration
+    return record
 
 
 # --- manifest -------------------------------------------------------------------------------
 # 3: adds ``paraphrase``, the planner settings the runtime paraphraser uses. A version-2 manifest
 # lacks them, so it cannot vouch for the planner of the run it describes.
-MANIFEST_VERSION = 3
+# 4: adds ``orchestrator``, the OrchestratorConfig an adaptive arm's agent and runner use, null for
+# Advanced and legacy (spec §9.1, §10.5); read back by ``config.settings.recorded_orchestrator_config``.
+MANIFEST_VERSION = 4
 
 
 def _planner_settings(settings):
@@ -267,6 +301,29 @@ def _planner_settings(settings):
     from config.settings import load_paraphrase_settings
 
     return load_paraphrase_settings()
+
+
+def _orchestrator_settings(system: str, given: OrchestratorConfig | None) -> OrchestratorConfig | None:
+    """``given`` itself, or the orchestrator config of ``system`` resolved now (defaults < environment;
+    None for an unorchestrated system, whose environment is not read).
+
+    ``given`` must be ``system``'s own config: an OrchestratorConfig that the strict manifest reader
+    accepts for ``system`` (exact types, bounds, the system's policy); an unorchestrated system takes
+    none. Raises ValueError otherwise.
+    """
+    from config.settings import load_orchestrator_config, recorded_orchestrator_config
+
+    if given is None:
+        return load_orchestrator_config(system)
+    if system not in ADAPTIVE_SYSTEMS:
+        raise ValueError(f"{system} has no orchestrator, got {given!r}")
+    if not isinstance(given, OrchestratorConfig):
+        raise ValueError(f"{system}: orchestrator must be an OrchestratorConfig, not {type(given).__name__}")
+    try:
+        recorded_orchestrator_config({"system": system, "orchestrator": given.model_dump()})
+    except ValueError as error:
+        raise ValueError(f"the given orchestrator is not {system}'s: {error}") from None
+    return given
 
 
 def _sha256(path: Path) -> str:
@@ -320,15 +377,19 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
                  pricing: Pricing | None, questions: Path, db: Path, bm25_dir: Path,
                  chroma_dir: Path, repo_root: Path, bm25_name: str = "bm25-table",
                  semantic=None, official: bool = False,
-                 paraphrase_settings=None) -> dict[str, object]:
+                 paraphrase_settings=None, orchestrator: OrchestratorConfig | None = None) -> dict[str, object]:
     """Everything a run's records depend on. Large files (corpus, BM25 pickle) are identified by
     size and mtime, not hashed; the question file and the BM25 manifest are hashed.
 
     ``semantic`` is the SemanticLayer the agent uses (None: the process-cached default);
     ``official`` marks a clean-tree benchmark run. ``paraphrase_settings`` is the
     ParaphraseSettings the agent's paraphraser uses (None: resolved now from the environment);
-    pass the manifest to ``open_runner(manifest=...)``, which gives the paraphraser exactly these.
+    ``orchestrator`` the OrchestratorConfig of an adaptive system (None: resolved now from the
+    environment; an unorchestrated system records null). Pass the manifest to
+    ``open_runner(manifest=...)``, which gives the paraphraser and the agent exactly these.
     """
+    config = experiment_config(system)
+    orchestrator = _orchestrator_settings(system, orchestrator)
     import inspect
 
     from config.settings import DENSE_MODEL_NAME, RERANK_MODEL_NAME, RRF_CONSTANT
@@ -345,7 +406,7 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
     return {
         "manifest_version": MANIFEST_VERSION,
         "system": system,
-        "config": dataclasses.asdict(experiment_config(system)),
+        "config": dataclasses.asdict(config),
         "llm": {"provider": "openai", "model": model, "timeout": DEFAULT_TIMEOUT,
                 "max_retries": DEFAULT_MAX_RETRIES, "temperature": temperature, "seed": seed},
         "pricing": None if pricing is None else {"input_per_mtok": str(pricing.input_per_mtok),
@@ -354,6 +415,7 @@ def run_manifest(system: str, *, model: str, temperature: float | None, seed: in
         "semantic": {"fingerprint": semantic.fingerprint, "version": SEMANTIC_FINGERPRINT_VERSION,
                      "vocabulary_chars": len(vocabulary_block(semantic))},
         "paraphrase": planner.model_dump(),
+        "orchestrator": None if orchestrator is None else orchestrator.model_dump(),
         "dataset": {"path": str(questions.resolve()), "sha256": _sha256(questions)},
         "corpus": _file_identity(db),
         "bm25": {"name": bm25_name,
@@ -380,9 +442,15 @@ _OMITTED = object()  # an open_runner sampling argument not passed (None is an e
 
 
 def _bind_to_manifest(manifest, *, system: str, config: AgentConfig, model: str, semantic,
-                      settings, given_id: str | None, temperature=_OMITTED, seed=_OMITTED):
-    """``(planner settings, manifest id, temperature, seed)`` for a ``system`` runner bound to
-    ``manifest``.
+                      settings, given_id: str | None, temperature=_OMITTED, seed=_OMITTED,
+                      orchestrator: OrchestratorConfig | None = None):
+    """``(planner settings, manifest id, temperature, seed, orchestrator config)`` for a ``system``
+    runner bound to ``manifest``.
+
+    Its ``orchestrator`` block must meet ``recorded_orchestrator_config`` (checked right after the
+    version, before any equality check); it is the config the runner and its agent use, so a bound
+    runner never reads the environment (``orchestrator``, when given, must be an OrchestratorConfig
+    equal to it as canonical JSON, and is then returned itself).
 
     The manifest must describe this runner: its system, its config (``experiment_config(system)``),
     its model and its semantic fingerprint, compared as canonical JSON. ``temperature`` and ``seed``
@@ -403,7 +471,19 @@ def _bind_to_manifest(manifest, *, system: str, config: AgentConfig, model: str,
     version = manifest.get("manifest_version")
     if type(version) is not int or version != MANIFEST_VERSION:
         raise ValueError(f"manifest version {version!r} cannot bind a runner: version {MANIFEST_VERSION} "
-                         "manifests record the planner settings")
+                         "manifests record the planner settings and the orchestrator")
+    from config.settings import recorded_orchestrator_config
+
+    try:
+        block = recorded_orchestrator_config(manifest)
+    except ValueError as error:
+        raise ValueError(f"the manifest cannot vouch for its orchestrator: {error}") from None
+    if orchestrator is not None:
+        if not isinstance(orchestrator, OrchestratorConfig):
+            raise ValueError(f"the given orchestrator must be an OrchestratorConfig, not {type(orchestrator).__name__}")
+        if block is None or _canonical(orchestrator.model_dump()) != _canonical(block.model_dump()):
+            raise ValueError(f"orchestrator {orchestrator.model_dump()} differs from the manifest's "
+                             f"{None if block is None else block.model_dump()}")
     llm = manifest.get("llm")
     entry = manifest.get("semantic")
     for name, recorded, actual in (
@@ -438,7 +518,8 @@ def _bind_to_manifest(manifest, *, system: str, config: AgentConfig, model: str,
     if given_id is not None and given_id != computed:
         raise ValueError(f"manifest_id {given_id!r} is not the given manifest's id {computed}")
     planner = settings if settings is not None else planner
-    return planner, computed, sampling["temperature"], sampling["seed"]
+    return planner, computed, sampling["temperature"], sampling["seed"], (
+        orchestrator if orchestrator is not None else block)
 
 
 # --- runner ---------------------------------------------------------------------------------
@@ -447,20 +528,41 @@ class ExperimentRunner:
 
     An exception the agent does not turn into a run becomes an error record that keeps the
     calls made before it (the exception message is never kept: it may carry secrets).
+
+    ``orchestrator`` is given exactly for the adaptive systems, with the system's own policy (spec
+    §9.1); it discriminates adaptive records. Their records carry ``orchestrator`` (the config block)
+    and ``telemetry.locator_calls`` (spec R8-A1: the agent's authoritative ``locator_calls``, read
+    after ``run`` returns or raises; anything but an int >= 0 raises, chained to the agent's
+    exception when there was one), in the run and the error path. An adaptive error record also
+    carries ``orchestration`` (P7): the agent's public question snapshot ``orchestration``, read after
+    ``run`` raises; null when the run raised before the question state existed, and anything but
+    null or a P7 mapping raises (chained to the agent's exception). ``last_calls``: this question's
+    per-call usage rows (plan P14), set by every ``run``.
     """
 
     def __init__(self, system: str, agent, *, config: AgentConfig, model: str, stages: StageCounter,
                  retrieval: RetrievalCounter, usage: TokenUsage | None, pricing: Pricing | None = None,
-                 manifest_id: str | None = None, semantic_fingerprint: str | None = None):
+                 manifest_id: str | None = None, semantic_fingerprint: str | None = None,
+                 orchestrator: OrchestratorConfig | None = None):
+        if orchestrator is not None and not isinstance(orchestrator, OrchestratorConfig):
+            raise TypeError(f"orchestrator must be an OrchestratorConfig, got {type(orchestrator).__name__}")
+        if (orchestrator is not None) != (system in ADAPTIVE_SYSTEMS):
+            raise ValueError(f"{system}: an orchestrator is given exactly for the adaptive systems "
+                             f"{ADAPTIVE_SYSTEMS}")
+        if orchestrator is not None and orchestrator.policy != ORCHESTRATOR_POLICIES[system]:
+            raise ValueError(f"{system}: orchestrator policy {orchestrator.policy!r} is not the system's "
+                             f"{ORCHESTRATOR_POLICIES[system]!r}")
         self.system, self.config, self.model, self.manifest_id = system, config, model, manifest_id
         self.semantic_fingerprint = semantic_fingerprint
+        self.orchestrator = orchestrator
+        self.last_calls: list[dict[str, object]] = []
         self._agent, self._stages, self._retrieval = agent, stages, retrieval
         self._usage, self._pricing = usage, pricing
 
     def run(self, question_id, question: str, qa_history=()) -> dict[str, object]:
         stages_before, retrieval_before = Counter(self._stages.counts), self._retrieval.calls
         tokens_before = {name: list(row) for name, row in self._stages.tokens.items()}
-        log_before = len(self._retrieval.log)
+        log_before, calls_before = len(self._retrieval.log), len(self._stages.call_log)
         usage_before = self._usage.snapshot() if self._usage is not None else None
         started = time.perf_counter()
         run = failure = None
@@ -470,6 +572,24 @@ class ExperimentRunner:
             _LOG.exception("agent run failed for id %s", question_id)  # traceback on the log only
             failure = error
         seconds = time.perf_counter() - started
+        self.last_calls = [dict(row) for row in self._stages.call_log[calls_before:]]
+        locator_calls = None
+        if self.orchestrator is not None:
+            locator_calls = getattr(self._agent, "locator_calls", _ABSENT)
+            if type(locator_calls) is not int or locator_calls < 0:
+                shown = "no counter" if locator_calls is _ABSENT else repr(locator_calls)
+                raise RuntimeError(f"{self.system}: the agent reported no valid locator_calls ({shown}); an "
+                                   "adaptive record needs the authoritative count") from failure
+            if run is None:  # the agent raised: P7 comes from its public question snapshot (Task 13 review F1)
+                snapshot = getattr(self._agent, "orchestration", _ABSENT)
+                if snapshot is not None and not (isinstance(snapshot, Mapping) and set(snapshot) == _P7_KEYS):
+                    shown = ("no snapshot" if snapshot is _ABSENT else sorted(snapshot)
+                             if isinstance(snapshot, Mapping) else type(snapshot).__name__)
+                    raise RuntimeError(f"{self.system}: the agent reported no valid orchestration snapshot "
+                                       f"({shown}); an adaptive error record needs its P7 record") from failure
+        if run is not None and (run.orchestration is not None) != (self.orchestrator is not None):
+            raise RuntimeError(f"{self.system}: the agent's run {'lacks' if run.orchestration is None else 'has'} "
+                               "an orchestration record; the agent does not match this runner's system")
         stages = dict(sorted((self._stages.counts - stages_before).items()))
         retrieval_calls = self._retrieval.calls - retrieval_before
         retrieval = self._retrieval.log[log_before:]
@@ -483,6 +603,9 @@ class ExperimentRunner:
             record["telemetry"].update(llm_calls=sum(stages.values()), llm_calls_by_stage=stages,
                                        retrieval_calls=retrieval_calls, tokens=tokens)
             record["retrieval"] = [dict(call) for call in retrieval]
+            if self.orchestrator is not None:  # plain JSON data; null: no question state existed
+                record["orchestration"] = (None if snapshot is None
+                                           else json.loads(json.dumps(snapshot, allow_nan=False)))
         else:
             record = run_record(run, question_id=question_id, question=question, system=self.system,
                                 config=self.config, model=self.model, retrieval_calls=retrieval_calls,
@@ -490,7 +613,14 @@ class ExperimentRunner:
         record["telemetry"]["tokens_by_stage"] = by_stage
         record["manifest_id"] = self.manifest_id
         record["semantic_fingerprint"] = self.semantic_fingerprint
+        if self.orchestrator is not None:
+            record["telemetry"]["locator_calls"] = locator_calls
+            record["orchestrator"] = self.orchestrator.model_dump()
         return record
+
+
+_ABSENT = object()  # an agent without a ``locator_calls`` or ``orchestration`` attribute
+_P7_KEYS = frozenset({"decisions", "plans", "used", "reasks", "initial_retrieval_calls"})  # plan P7
 
 
 def _tokens_by_stage(before: Mapping[str, Sequence[int]],
@@ -513,7 +643,8 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
                 pricing: Pricing | None = None, manifest_id: str | None = None,
                 llm: StructuredLlm | None = None, build: Callable | None = None,
                 semantic=None, paraphrase_settings=None,
-                manifest: Mapping[str, object] | None = None) -> ExperimentRunner:
+                manifest: Mapping[str, object] | None = None,
+                orchestrator: OrchestratorConfig | None = None) -> ExperimentRunner:
     """Open the real components for ``system``. ``llm`` replaces the OpenAI client (no token
     usage is then reported); ``build`` replaces ``build_agent`` (tests). ``semantic`` is the one
     SemanticLayer shared with the agent and recorded in every record (None: the default).
@@ -527,20 +658,29 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
     agent is built. A ``manifest_id`` without its ``manifest`` is refused. Standalone (neither
     given, exploratory use): ``paraphrase_settings`` or, if None, the settings resolved now from
     the environment, and an omitted ``temperature`` or ``seed`` is None (provider default). Either
-    way the paraphraser never re-reads the environment later."""
+    way the paraphraser never re-reads the environment later.
+
+    The orchestrator config follows the same rule (plan P2a): bound, the manifest's validated
+    ``orchestrator`` block (a given ``orchestrator`` must equal it); standalone, ``orchestrator`` or,
+    if None, the config resolved now from the environment. For an adaptive system that one object
+    builds its ``AdaptiveAgent`` (with ``retrieval_calls`` reading this runner's retrieval counter,
+    plan P13) and is the runner's ``orchestrator``; Advanced and legacy have none, and their
+    ``build`` gets neither keyword."""
     config = experiment_config(system)
     if semantic is None:
         from src.semantic import default_layer
 
         semantic = default_layer()
     if manifest is not None:
-        paraphrase_settings, manifest_id, temperature, seed = _bind_to_manifest(
+        paraphrase_settings, manifest_id, temperature, seed, orchestrator = _bind_to_manifest(
             manifest, system=system, config=config, model=model, semantic=semantic,
-            settings=paraphrase_settings, given_id=manifest_id, temperature=temperature, seed=seed)
+            settings=paraphrase_settings, given_id=manifest_id, temperature=temperature, seed=seed,
+            orchestrator=orchestrator)
     elif manifest_id is not None:
         raise ValueError("manifest_id binds the runner to a run manifest: pass that manifest too")
     else:
         paraphrase_settings = _planner_settings(paraphrase_settings)
+        orchestrator = _orchestrator_settings(system, orchestrator)
         temperature = None if temperature is _OMITTED else temperature
         seed = None if seed is _OMITTED else seed
     if config.retriever_mode in ("hybrid", "hybrid_rerank") and chroma_dir is None:
@@ -554,11 +694,14 @@ def open_runner(system: str, *, db: Path, bm25_dir: Path, chroma_dir: Path | Non
     if build is None:
         from src.agent.factory import build_agent as build
     stages, retrieval = StageCounter(llm, usage), RetrievalCounter()
+    adaptive = ({} if system not in ADAPTIVE_SYSTEMS
+                else {"orchestrator": orchestrator, "retrieval_calls": lambda: retrieval.calls})
     agent = build(config, llm=CountingLlm(stages), db=db, bm25_dir=bm25_dir, chroma_dir=chroma_dir,
-                  retriever_wrapper=retrieval, semantic=semantic, paraphrase_settings=paraphrase_settings)
+                  retriever_wrapper=retrieval, semantic=semantic, paraphrase_settings=paraphrase_settings,
+                  **adaptive)
     return ExperimentRunner(system, agent, config=config, model=model, stages=stages,
                             retrieval=retrieval, usage=usage, pricing=pricing, manifest_id=manifest_id,
-                            semantic_fingerprint=semantic.fingerprint)
+                            semantic_fingerprint=semantic.fingerprint, orchestrator=orchestrator)
 
 
 def error_record(*, question_id, question: str, system: str, config: AgentConfig, model: str,

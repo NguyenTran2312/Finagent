@@ -103,6 +103,50 @@ class AgentFactoryTests(unittest.TestCase):
                 build_agent(AgentConfig(retriever_mode="none"), llm=CountingLlm(ScriptedLlm()),
                             db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=None, semantic=layer)
 
+    def test_build_agent_uses_the_given_max_replans(self):  # plan Task 13, F1: the given object sets Q_r
+        from config.settings import OrchestratorConfig
+        from src.agent.adaptive import AdaptiveAgent
+        from src.agent.orchestrator import Budget
+        from src.agent.policy import FixedPolicy, LlmPolicy
+
+        def built(system, orchestrator, **kwargs):
+            config = dataclasses.replace(experiment_config(system), retriever_mode="none")
+            return build_agent(config, llm=llm, db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=None,
+                               orchestrator=orchestrator, **kwargs)
+
+        llm = CountingLlm(ScriptedLlm())
+        for policy, system in (("python_default", "fixed_adaptive_rag"), ("llm", "dynamic_agentic_rag")):
+            for replans in (0, 2):
+                with self.subTest(policy=policy, max_replans=replans):
+                    orchestrator = OrchestratorConfig(policy=policy, max_replans=replans, max_reasks=0)
+                    agent = built(system, orchestrator)
+                    self.assertIsInstance(agent, AdaptiveAgent)
+                    self.assertIs(agent._orchestrator, orchestrator)
+                    self.assertEqual(Budget.initial(agent._config, agent._orchestrator).replans, replans)
+                    if policy == "llm":
+                        self.assertIsInstance(agent._policy, LlmPolicy)
+                        self.assertIs(agent._policy._llm, llm)  # decision calls go through the runner's counters
+                        self.assertEqual(agent._policy._max_reasks, 0)
+                    else:
+                        self.assertIsInstance(agent._policy, FixedPolicy)
+        counter = lambda: 0  # noqa: E731
+        fixed = OrchestratorConfig(policy="python_default", max_replans=1, max_reasks=1)
+        self.assertIs(built("fixed_adaptive_rag", fixed, retrieval_calls=counter)._retrieval_calls, counter)
+
+    def test_build_agent_without_orchestrator_keeps_the_reasoning_agent(self):
+        from src.agent.adaptive import AdaptiveAgent
+
+        agent = build_agent(AgentConfig(retriever_mode="none"), llm=CountingLlm(ScriptedLlm()),
+                            db=Path("x.sqlite3"), bm25_dir=Path("bm25"), chroma_dir=None)
+        self.assertIs(type(agent), ReasoningAgent)
+        self.assertNotIsInstance(agent, AdaptiveAgent)
+        with self.assertRaises(ValueError):  # a retrieval counter without an orchestrator would be ignored
+            build_agent(AgentConfig(retriever_mode="none"), llm=CountingLlm(ScriptedLlm()), db=Path("x.sqlite3"),
+                        bm25_dir=Path("bm25"), chroma_dir=None, retrieval_calls=lambda: 0)
+        with self.assertRaises(TypeError):
+            build_agent(AgentConfig(retriever_mode="none"), llm=CountingLlm(ScriptedLlm()), db=Path("x.sqlite3"),
+                        bm25_dir=Path("bm25"), chroma_dir=None, orchestrator={"policy": "llm"})
+
     def test_agent_package_imports_are_light(self):
         names = ["src.agent"] + [m.name for m in pkgutil.iter_modules(src.agent.__path__, "src.agent.")]
         self.assertIn("src.agent.factory", names)

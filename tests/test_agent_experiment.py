@@ -21,7 +21,8 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 
-from config.settings import ParaphraseSettings, load_paraphrase_settings, recorded_paraphrase_settings
+from config.settings import (ParaphraseSettings, load_orchestrator_config, load_paraphrase_settings,
+                             recorded_paraphrase_settings)
 from src.agent.agent import ReasoningAgent
 from src.agent.experiment import (
     ADAPTIVE_FIELDS,
@@ -374,15 +375,24 @@ class TelemetryTest(unittest.TestCase):
         self.assertEqual((counter.calls, counter.log[-1]["error"], counter.log[-1]["ranked"]), (2, "RuntimeError", None))
 
 
-def bound(max_subqueries=8, *, system="advanced_rag", model="test-model", semantic=None, **extra):
+_RESOLVED = object()  # bound(): the system's orchestrator block as load_orchestrator_config resolves it
+
+
+def bound(max_subqueries=8, *, system="advanced_rag", model="test-model", semantic=None, orchestrator=_RESOLVED,
+          **extra):
     """The smallest manifest a provenance-bound runner accepts: this version, the runner's system,
-    config, model, sampling (unset, as run_manifest records it) and semantic fingerprint, and the
-    planner settings."""
+    config, model, sampling (unset, as run_manifest records it) and semantic fingerprint, the
+    planner settings and the orchestrator block (null for unorchestrated systems; ``orchestrator``
+    replaces it as given)."""
+    if orchestrator is _RESOLVED:
+        resolved = load_orchestrator_config(system)
+        orchestrator = None if resolved is None else resolved.model_dump()
     return {"manifest_version": MANIFEST_VERSION, "system": system,
             "config": dataclasses.asdict(experiment_config(system)),
             "llm": {"model": model, "temperature": None, "seed": None},
             "semantic": {"fingerprint": (semantic or default_layer()).fingerprint},
-            "paraphrase": ParaphraseSettings(max_subqueries=max_subqueries).model_dump(), **extra}
+            "paraphrase": ParaphraseSettings(max_subqueries=max_subqueries).model_dump(),
+            "orchestrator": orchestrator, **extra}
 
 
 BOUND = bound()  # advanced_rag, "test-model", the default layer, SETTINGS' planner settings
@@ -738,7 +748,7 @@ class ManifestTest(unittest.TestCase):
     def test_manifest_has_semantic_identity(self):
         layer = default_layer()
         manifest = self.manifest(semantic=layer)
-        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertEqual(manifest["manifest_version"], 4)
         self.assertEqual(manifest["semantic"], {"fingerprint": layer.fingerprint,
                                                 "version": SEMANTIC_FINGERPRINT_VERSION,
                                                 "vocabulary_chars": len(vocabulary_block(layer))})
@@ -1030,9 +1040,11 @@ def _load_script():
 
 
 class FakeRunner:
-    """Stands in for ExperimentRunner; records carry the manifest id the script opened it with."""
+    """Stands in for ExperimentRunner; records carry the manifest id the script opened it with and the usage
+    telemetry an ExperimentRunner states for this question's ``last_calls`` rows."""
 
     config, model = ADVANCED, "m"
+    last_calls = []
 
     def __init__(self):
         self.calls = []
@@ -1044,7 +1056,36 @@ class FakeRunner:
 
     def run(self, question_id, question, qa_history=()):
         self.calls.append((question_id, question, qa_history))
-        return {"id": question_id, "status": "answered", "reason": None, "manifest_id": self.manifest_id}
+        # A subclass without last_calls (test_last_calls_is_required) still returns its record: the script's own
+        # read of runner.last_calls is what must fail there.
+        return {"id": question_id, "status": "answered", "reason": None, "manifest_id": self.manifest_id,
+                "telemetry": self.telemetry(getattr(self, "last_calls", []))}
+
+    @staticmethod
+    def telemetry(rows):
+        """The usage telemetry of ``ExperimentRunner.run`` for these P14 rows: null tokens in every row means no
+        TokenUsage meter (tokens and tokens_by_stage null); otherwise each incomplete row is one response without
+        usage, and ``tokens`` is null when no response reported usage. No pricing, so no cost."""
+        stages = dict(sorted(Counter(row["schema"] for row in rows).items()))
+        telemetry = {"llm_calls": len(rows), "llm_calls_by_stage": stages, "tokens": None, "tokens_by_stage": None}
+        if rows and all(row["input_tokens"] is None for row in rows):
+            return telemetry
+        by_stage = {}
+        for row in rows:
+            entry = by_stage.setdefault(row["schema"], {"calls": 0, "input_tokens": 0, "output_tokens": 0,
+                                                        "complete": True})
+            entry["calls"] += 1
+            entry["input_tokens"] += row["input_tokens"]
+            entry["output_tokens"] += row["output_tokens"]
+            entry["complete"] = entry["complete"] and row["complete"]
+        telemetry["tokens_by_stage"] = dict(sorted(by_stage.items()))
+        if any(row["complete"] for row in rows):
+            unreported = sum(not row["complete"] for row in rows)
+            tokens_in, tokens_out = sum(r["input_tokens"] for r in rows), sum(r["output_tokens"] for r in rows)
+            telemetry["tokens"] = {"input": tokens_in, "output": tokens_out, "total": tokens_in + tokens_out,
+                                   "complete": unreported == 0, "responses_without_usage": unreported,
+                                   "failed_calls": 0, "estimated_cost_usd": None}
+        return telemetry
 
 
 class RunExperimentScriptTest(unittest.TestCase):
@@ -1262,6 +1303,930 @@ class RunExperimentScriptTest(unittest.TestCase):
         for extra in (("--ids", "9"), ("--input-price-per-mtok", "1"), ("--temperature", "3")):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 self.main(*extra)
+
+    # --- plan Task 13: the per-call usage sidecar (P14) ---------------------------------------------------
+    def main_with(self, runner, *extra):
+        """``main`` with a given runner (``main`` builds a plain FakeRunner)."""
+        stderr = io.StringIO()
+        with mock.patch.object(self.script, "open_runner", side_effect=runner.open), \
+                mock.patch.object(self.script, "clean_tree_problems", side_effect=lambda root: list(self.problems)), \
+                mock.patch("src.agent.experiment._git_state",
+                           return_value={"commit": "c" * 40, "dirty": False, "untracked": False}), \
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test"}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            try:
+                return self.script.main(self.argv(*extra))
+            finally:
+                self.stderr = stderr.getvalue()
+
+    def usage_rows(self):
+        return [json.loads(line) for line in (self.tmp / "out.jsonl.calls.jsonl").read_text(encoding="utf-8")
+                .splitlines()]
+
+    def test_run_experiment_writes_one_usage_row_per_call(self):
+        calls = self.tmp / "out.jsonl.calls.jsonl"
+        calls.write_text('{"id": 9, "index": 0, "schema": "stale"}\n', encoding="utf-8")  # a fresh run replaces it
+        runner = RowsRunner(self.tmp)
+        self.assertEqual(self.main_with(runner), 0)
+        self.assertEqual(self.usage_rows(), [
+            {"id": 1, "index": 0, **ROWS[1][0]}, {"id": 1, "index": 1, **ROWS[1][1]}, {"id": 2, "index": 0, **ROWS[2][0]}])
+        # When question 2 ran, question 1's rows and record were already written and flushed (rows first).
+        rows_seen, records_seen = runner.seen[1]
+        self.assertEqual([row["id"] for row in rows_seen], [1, 1])
+        self.assertEqual([record["id"] for record in records_seen], [1])
+        self.assertEqual([r["id"] for r in self.records()], [1, 2])
+
+    def test_resume_drops_usage_rows_of_unfinished_questions(self):  # Review Focus 4
+        self.main_with(RowsRunner(self.tmp), "--limit", "1")
+        with open(self.tmp / "out.jsonl.calls.jsonl", "a", encoding="utf-8") as handle:  # interrupted question 2:
+            handle.write(json.dumps({"id": 2, "index": 0, **ROWS[2][0]}) + "\n")  # its rows were written,
+            handle.write('{"id": 2, "index": 1, "sch')  # one of them partly,
+        self.append('{"id": 2, "status": "ans')  # and its record line never completed
+        self.assertEqual(self.main_with(RowsRunner(self.tmp), "--resume"), 0)
+        rows = self.usage_rows()
+        self.assertEqual([(row["id"], row["index"]) for row in rows], [(1, 0), (1, 1), (2, 0)])
+        self.assertEqual([r["id"] for r in self.records()], [1, 2])
+        for record in self.records():  # sidecar totals equal record totals, question by question
+            self.assertEqual(len([row for row in rows if row["id"] == record["id"]]), len(ROWS[record["id"]]))
+        self.assertEqual(list(self.tmp.glob("*.tmp")), [])
+
+    def test_resume_refuses_a_malformed_usage_row(self):
+        self.main_with(RowsRunner(self.tmp), "--limit", "1")
+        with open(self.tmp / "out.jsonl.calls.jsonl", "a", encoding="utf-8") as handle:
+            handle.write("not json\n")
+        with self.assertRaises(SystemExit):
+            self.main_with(RowsRunner(self.tmp), "--resume")
+        self.assertIn("not a JSON usage row", self.stderr)
+        self.assertEqual([r["id"] for r in self.records()], [1])
+
+    # --- review finding 2: completed questions' rows are reconciled before anything changes -----------------
+    def real_run(self, *replies, limit="1", **kwargs):
+        """The script over a real ExperimentRunner (Advanced, offline scripted replies, metered by default); two
+        lookup questions. Returns the opened runner."""
+        self.questions.write_text("".join(json.dumps({"id": i, "question": Q_LOOKUP}, ensure_ascii=False) + "\n"
+                                          for i in (1, 2)), encoding="utf-8")
+        runner, _ = adaptive_runner("advanced_rag", *replies, **{"metered": True, **kwargs})
+        runner.semantic_fingerprint = default_layer().fingerprint
+        opened = _Opened(runner)
+        self.assertEqual(self.main_with(opened, *(("--limit", limit) if limit else ())), 0)
+        return opened
+
+    def artifacts(self):
+        return {path.name: path.read_bytes() for path in sorted(self.tmp.glob("out.jsonl*"))}
+
+    def assertRefusedUnchanged(self, opened, *messages):
+        """A refused resume: exit 2, each message on stderr, every artifact byte-identical, no temporary file and no
+        question run."""
+        before = self.artifacts()
+        opened.runner.run = mock.Mock(side_effect=AssertionError("no question may run"))
+        with self.assertRaises(SystemExit) as caught:
+            self.main_with(opened, "--resume")
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("cannot resume", self.stderr)
+        for message in messages:
+            self.assertIn(message, self.stderr)
+        self.assertEqual(self.artifacts(), before)
+        self.assertEqual(list(self.tmp.glob("*.tmp")), [])
+        opened.runner.run.assert_not_called()
+
+    def calls_lines(self):
+        return (self.tmp / "out.jsonl.calls.jsonl").read_text(encoding="utf-8").splitlines()
+
+    def write_calls(self, text):
+        (self.tmp / "out.jsonl.calls.jsonl").write_bytes(text.encode("utf-8"))
+
+    def test_resume_reconciles_real_records_with_their_rows(self):  # case 1: matching sidecar
+        opened = self.real_run(LOOKUP_PLAN, draft(), LOOKUP_PLAN, draft())
+        first = self.usage_rows()
+        self.assertEqual([(r["id"], r["index"], r["schema"]) for r in first], [(1, 0, "QueryPlan"), (1, 1, "SolutionDraft")])
+        self.assertEqual(self.main_with(opened, "--resume"), 0)
+        self.assertEqual(self.usage_rows()[:2], first)
+        self.assertEqual([(r["id"], r["index"]) for r in self.usage_rows()], [(1, 0), (1, 1), (2, 0), (2, 1)])
+        self.assertEqual([r["id"] for r in self.records()], [1, 2])
+
+    def test_resume_refuses_a_missing_sidecar_of_completed_calls(self):  # case 2: no silent re-creation
+        opened = self.real_run(LOOKUP_PLAN, draft())
+        (self.tmp / "out.jsonl.calls.jsonl").unlink()
+        self.append('{"id": 2, "status": "ans')  # an interrupted record stays as it was too
+        self.assertRefusedUnchanged(opened, "out.jsonl.calls.jsonl is missing", "2 LLM calls")
+        self.assertFalse((self.tmp / "out.jsonl.calls.jsonl").exists())
+
+    def test_resume_refuses_unreconciled_rows_of_completed_questions(self):  # cases 3-7
+        lines = None
+
+        def edit(change):
+            return lambda: self.write_calls(change(list(lines)))
+
+        def row(position, **fields):
+            return json.dumps({**json.loads(lines[position]), **fields})
+
+        cases = {
+            "missing_row": (edit(lambda l: l[0] + "\n"), "index 1 is missing"),
+            "duplicate_row": (edit(lambda l: "\n".join(l + [l[0]]) + "\n"), "index 0 appears twice"),
+            "duplicate_index": (edit(lambda l: l[0] + "\n" + row(1, index=0) + "\n"), "index 0 appears twice"),
+            "index_gap": (edit(lambda l: l[0] + "\n" + row(1, index=2) + "\n"), "index 1 is missing"),
+            "truncated_row": (edit(lambda l: l[0] + "\n" + l[1][:20]), "index 1 is missing"),
+            "id_only_row": (edit(lambda l: '{"id": 1}\n'), "fields"),
+            "extra_field": (edit(lambda l: row(0, cost=1) + "\n" + l[1] + "\n"), "fields"),
+            "bool_index": (edit(lambda l: row(0, index=False) + "\n" + l[1] + "\n"), "index"),
+            "string_tokens": (edit(lambda l: row(0, input_tokens="100") + "\n" + l[1] + "\n"), "input_tokens"),
+            "negative_tokens": (edit(lambda l: row(0, input_tokens=-1) + "\n" + l[1] + "\n"), "input_tokens"),
+            "half_null_tokens": (edit(lambda l: row(0, output_tokens=None) + "\n" + l[1] + "\n"), "tokens"),
+            "string_complete": (edit(lambda l: row(0, complete="true") + "\n" + l[1] + "\n"), "complete"),
+            "other_id_type": (edit(lambda l: row(0, id="1") + "\n" + row(1, id="1") + "\n"), "id"),
+            "wrong_stage": (edit(lambda l: row(0, schema="MetricChoices") + "\n" + l[1] + "\n"), "llm_calls_by_stage"),
+            "wrong_tokens": (edit(lambda l: row(0, input_tokens=101) + "\n" + l[1] + "\n"), "tokens"),
+            "wrong_completeness": (edit(lambda l: row(0, complete=False) + "\n" + l[1] + "\n"), "complete"),
+        }
+        for name, (tamper, message) in cases.items():
+            with self.subTest(name):
+                for path in self.tmp.glob("out.jsonl*"):
+                    path.unlink()
+                opened = self.real_run(LOOKUP_PLAN, draft())
+                lines = self.calls_lines()
+                tamper()
+                self.assertRefusedUnchanged(opened, "completed record 1", message)
+
+    def test_resume_keeps_recovering_rows_of_unfinished_questions(self):  # case 8, with real records
+        opened = self.real_run(LOOKUP_PLAN, draft(), LOOKUP_PLAN, draft())
+        completed = self.calls_lines()
+        self.write_calls("\n".join(completed) + "\n" + json.dumps({"id": 2, "index": 0, "schema": "QueryPlan",
+                                                                    "input_tokens": 100, "output_tokens": 10,
+                                                                    "complete": True}) + '\n{"id": 2, "index": 1')
+        self.append('{"id": 2, "status": "ans')
+        self.assertEqual(self.main_with(opened, "--resume"), 0)
+        self.assertIn("removed 2 usage rows of unfinished questions", self.stderr)
+        self.assertIn("removed an incomplete final line", self.stderr)
+        self.assertEqual(self.calls_lines()[:2], completed)
+        self.assertEqual([(r["id"], r["index"]) for r in self.usage_rows()], [(1, 0), (1, 1), (2, 0), (2, 1)])
+        self.assertEqual([r["id"] for r in self.records()], [1, 2])
+
+    def test_resume_accepts_approved_missing_usage_and_zero_call_records(self):  # case 9
+        for name, kwargs in (("unmetered", dict(metered=False)), ("silent", dict(silent=("SolutionDraft",)))):
+            with self.subTest(name):
+                for path in self.tmp.glob("out.jsonl*"):
+                    path.unlink()
+                opened = self.real_run(LOOKUP_PLAN, draft(), LOOKUP_PLAN, draft(), **kwargs)
+                rows = self.usage_rows()
+                if name == "unmetered":  # no TokenUsage: null tokens, never complete
+                    self.assertEqual([(r["input_tokens"], r["complete"]) for r in rows], [(None, False)] * 2)
+                else:  # a response without usage: 0 delta, not complete
+                    self.assertEqual([(r["input_tokens"], r["complete"]) for r in rows], [(100, True), (0, False)])
+                self.assertEqual(self.main_with(opened, "--resume"), 0)
+                self.assertEqual([r["id"] for r in self.records()], [1, 2])
+        for path in self.tmp.glob("out.jsonl*"):
+            path.unlink()
+        zero = _Opened(_stub_runner("advanced_rag", _StubAgent(RuntimeError("before any call"), _ABSENT)))
+        zero.runner.semantic_fingerprint = default_layer().fingerprint
+        with self.assertLogs("src.agent.experiment", level="ERROR"):
+            self.assertEqual(self.main_with(zero, "--limit", "1"), 0)
+        self.assertEqual((self.records()[0]["telemetry"]["llm_calls"], self.usage_rows()), (0, []))
+        (self.tmp / "out.jsonl.calls.jsonl").unlink()  # a genuinely zero-call record needs no row
+        with self.assertLogs("src.agent.experiment", level="ERROR"):
+            self.assertEqual(self.main_with(zero, "--resume"), 0)
+        self.assertIn("no completed record needs a usage row", self.stderr)
+        self.assertEqual([r["id"] for r in self.records()], [1, 2])
+        self.assertEqual(self.usage_rows(), [])
+
+    # --- re-review finding: a completed record's usage telemetry is required, typed and consistent --------------
+    def tampered_run(self, record_change=None, rows_change=None, remove_sidecar=False, **kwargs):
+        """A real run of question 1 (2 LLM calls; metered unless ``kwargs`` say otherwise) whose record, rows or
+        sidecar are then changed. Returns the opened runner."""
+        for path in self.tmp.glob("out.jsonl*"):
+            path.unlink()
+        opened = self.real_run(LOOKUP_PLAN, draft(), **kwargs)
+        records, rows = self.records(), self.usage_rows()
+        if record_change is not None:
+            record_change(records[0])
+            self.out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
+        if rows_change is not None:
+            self.write_calls("".join(json.dumps(r) + "\n" for r in rows_change(rows)))
+        if remove_sidecar:
+            (self.tmp / "out.jsonl.calls.jsonl").unlink()
+        return opened
+
+    def test_resume_refuses_completed_records_with_missing_or_invalid_telemetry(self):
+        def telemetry(change):
+            return lambda record: change(record["telemetry"])
+
+        def without(*fields):
+            return telemetry(lambda t: [t.pop(field) for field in fields])
+
+        def tokens(**fields):
+            return telemetry(lambda t: t["tokens"].update(fields))
+
+        def stage(name, **fields):
+            return telemetry(lambda t: t["tokens_by_stage"][name].update(fields))
+
+        def altered(rows):
+            rows[0].update(schema="WrongSchema", input_tokens=999, output_tokens=888, complete=False)
+            return rows
+
+        cases = {  # name: (record change, rows change, message)
+            "missing_telemetry": (lambda r: r.pop("telemetry"), None, "has no telemetry"),
+            "null_telemetry": (lambda r: r.update(telemetry=None), None, "telemetry is null"),
+            "list_telemetry": (lambda r: r.update(telemetry=[]), None, "telemetry is list"),
+            "missing_llm_calls": (without("llm_calls"), None, "has no llm_calls"),
+            "missing_stage_counts": (without("llm_calls_by_stage"), None, "has no llm_calls_by_stage"),
+            "missing_tokens": (without("tokens"), None, "has no tokens"),
+            "missing_tokens_by_stage": (without("tokens_by_stage"), None, "has no tokens_by_stage"),
+            "null_llm_calls": (telemetry(lambda t: t.update(llm_calls=None)), None, "llm_calls"),
+            "bool_llm_calls": (telemetry(lambda t: t.update(llm_calls=True)), None, "llm_calls"),
+            "null_stage_counts": (telemetry(lambda t: t.update(llm_calls_by_stage=None)), None, "llm_calls_by_stage"),
+            "zero_stage_count": (telemetry(lambda t: t["llm_calls_by_stage"].update(MetricChoices=0)), None,
+                                 "llm_calls_by_stage"),
+            "stage_count_sum": (telemetry(lambda t: t["llm_calls_by_stage"].update(QueryPlan=2)), None,
+                                "llm_calls_by_stage"),
+            "null_tokens_with_usage": (telemetry(lambda t: t.update(tokens=None)), None, "tokens is null"),
+            "null_tokens_by_stage_with_usage": (telemetry(lambda t: t.update(tokens_by_stage=None)), None,
+                                                "tokens_by_stage is null"),
+            "wrong_aggregate_total": (tokens(total=999999), None, "tokens.total"),
+            "consistent_but_wrong_total": (tokens(input=401, total=441), None, "tokens"),
+            "missing_token_field": (telemetry(lambda t: t["tokens"].pop("responses_without_usage")), None, "tokens"),
+            "extra_token_field": (tokens(cached=0), None, "tokens"),
+            "string_total": (tokens(total="440"), None, "tokens"),
+            "bool_failed_calls": (tokens(failed_calls=False), None, "tokens"),
+            "complete_contradicts_counts": (tokens(responses_without_usage=1), None, "tokens.complete"),
+            "cost_of_incomplete_tokens": (tokens(complete=False, responses_without_usage=1,
+                                                 estimated_cost_usd="0.1"), None, "tokens"),
+            "missing_stage_entry_field": (telemetry(lambda t: t["tokens_by_stage"]["QueryPlan"].pop("complete")),
+                                          None, "tokens_by_stage"),
+            "int_stage_complete": (stage("QueryPlan", complete=1), None, "tokens_by_stage"),
+            "stage_entry_calls": (stage("QueryPlan", calls=2), None, "tokens_by_stage"),
+            "stage_missing_from_tokens": (telemetry(lambda t: t["tokens_by_stage"].pop("SolutionDraft")), None,
+                                          "tokens_by_stage"),
+            "aggregate_vs_stage_tokens": (stage("QueryPlan", input_tokens=101), None, "tokens_by_stage"),
+            "aggregate_vs_stage_complete": (stage("QueryPlan", complete=False), None, "tokens_by_stage"),
+            # the review's rows probes with the telemetry removed or emptied
+            "no_telemetry_matching_rows": (lambda r: r.pop("telemetry"), None, "has no telemetry"),
+            "no_telemetry_missing_row": (lambda r: r.pop("telemetry"), lambda rows: rows[:1], "has no telemetry"),
+            "no_telemetry_empty_rows": (lambda r: r.pop("telemetry"), lambda rows: [], "has no telemetry"),
+            "no_telemetry_extra_row": (lambda r: r.pop("telemetry"), lambda rows: rows + [dict(rows[0], index=2)],
+                                       "has no telemetry"),
+            "no_telemetry_altered_row": (lambda r: r.pop("telemetry"), altered, "has no telemetry"),
+            "null_telemetry_empty_rows": (lambda r: r.update(telemetry=None), lambda rows: [], "telemetry is null"),
+            "call_count_only": (lambda r: r.update(telemetry={"llm_calls": 2}), altered, "has no llm_calls_by_stage"),
+        }
+        for name, (record_change, rows_change, message) in cases.items():
+            with self.subTest(name):
+                opened = self.tampered_run(record_change, rows_change)
+                self.assertRefusedUnchanged(opened, "completed record 1", message)
+
+    def test_resume_refuses_null_usage_contradicting_the_rows(self):  # missing-usage semantics are not a bypass
+        unmetered = dict(metered=False)
+        cases = {  # name: (record change, rows change, run kwargs, message)
+            "unmetered_tokens_stated": (lambda r: r["telemetry"].update(tokens={
+                "input": 0, "output": 0, "total": 0, "complete": False, "responses_without_usage": 2,
+                "failed_calls": 0, "estimated_cost_usd": None}), None, unmetered, "tokens_by_stage is null"),
+            "unmetered_rows_with_tokens": (None, lambda rows: [dict(row, input_tokens=1, output_tokens=1)
+                                                               for row in rows], unmetered, "tokens_by_stage is null"),
+            "silent_tokens_nulled": (lambda r: r["telemetry"].update(tokens=None), None,
+                                     dict(silent=("SolutionDraft",)), "tokens is null"),
+        }
+        for name, (record_change, rows_change, kwargs, message) in cases.items():
+            with self.subTest(name):
+                opened = self.tampered_run(record_change, rows_change, **kwargs)
+                self.assertRefusedUnchanged(opened, "completed record 1", message)
+
+    def test_resume_refuses_a_missing_sidecar_of_contradicted_or_unstated_zero_calls(self):
+        def zero(**extra):
+            return lambda r: r["telemetry"].update(llm_calls=0, **extra)
+
+        cases = {  # name: (record change, message); the sidecar is removed in every case
+            "missing_telemetry": (lambda r: r.pop("telemetry"), "has no telemetry"),
+            "null_telemetry": (lambda r: r.update(telemetry=None), "telemetry is null"),
+            "missing_tokens": (lambda r: r["telemetry"].pop("tokens"), "has no tokens"),
+            "zero_claim_with_stage_counts": (zero(), "llm_calls_by_stage"),
+            "zero_claim_with_stage_tokens": (zero(llm_calls_by_stage={}), "tokens_by_stage"),
+            "zero_claim_with_tokens": (zero(llm_calls_by_stage={}, tokens_by_stage={}), "tokens"),
+            "zero_claim_with_unmetered_tokens": (zero(llm_calls_by_stage={}, tokens_by_stage=None), "tokens"),
+        }
+        for name, (record_change, message) in cases.items():
+            with self.subTest(name):
+                opened = self.tampered_run(record_change, remove_sidecar=True)
+                self.assertRefusedUnchanged(opened, "out.jsonl.calls.jsonl is missing", "completed record 1", message)
+                self.assertFalse((self.tmp / "out.jsonl.calls.jsonl").exists())
+
+    def test_resume_recovers_a_missing_sidecar_of_consistent_zero_call_records(self):
+        cases = {  # a metered and an unmetered record that made no LLM call: no row is needed
+            "metered": dict(llm_calls=0, llm_calls_by_stage={}, tokens=None, tokens_by_stage={}),
+            "unmetered": dict(llm_calls=0, llm_calls_by_stage={}, tokens=None, tokens_by_stage=None),
+        }
+        for name, telemetry in cases.items():
+            with self.subTest(name):
+                opened = self.tampered_run(lambda r: r["telemetry"].update(telemetry), remove_sidecar=True)
+                opened.runner.run = mock.Mock(side_effect=AssertionError("no question may run"))
+                self.assertEqual(self.main_with(opened, "--resume", "--ids", "1"), 0)  # nothing left to run
+                self.assertIn("no completed record needs a usage row", self.stderr)
+                self.assertEqual(self.usage_rows(), [])
+                self.assertEqual([r["id"] for r in self.records()], [1])
+
+    def test_resume_refuses_a_missing_sidecar_of_fake_runner_calls(self):  # FakeRunner records state their calls
+        self.main_with(RowsRunner(self.tmp), "--limit", "1")
+        (self.tmp / "out.jsonl.calls.jsonl").unlink()
+        before = self.artifacts()
+        with self.assertRaises(SystemExit):
+            self.main_with(RowsRunner(self.tmp), "--resume")
+        self.assertIn("out.jsonl.calls.jsonl is missing", self.stderr)
+        self.assertIn("2 LLM calls", self.stderr)
+        self.assertEqual(self.artifacts(), before)
+
+    def test_last_calls_is_required(self):  # F4: no getattr fallback
+        class NoRows(FakeRunner):
+            last_calls = property(lambda self: (_ for _ in ()).throw(AttributeError("last_calls")))
+
+        with self.assertRaises(AttributeError):
+            self.main_with(NoRows())
+
+
+ROWS = {1: [{"schema": "QueryPlan", "input_tokens": 100, "output_tokens": 10, "complete": True},
+            {"schema": "SolutionDraft", "input_tokens": 0, "output_tokens": 0, "complete": False}],  # no usage
+        2: [{"schema": "QueryPlan", "input_tokens": 90, "output_tokens": 9, "complete": True}]}
+
+
+class RowsRunner(FakeRunner):
+    """A FakeRunner whose questions make the ``ROWS`` calls; it keeps what the output files held when each
+    question started."""
+
+    def __init__(self, root=None):
+        super().__init__()
+        self.root, self.seen, self.last_calls = root, [], []
+
+    def run(self, question_id, question, qa_history=()):
+        calls, out = self.root / "out.jsonl.calls.jsonl", self.root / "out.jsonl"
+        self.seen.append(([json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()],
+                          [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+                          if out.exists() else []))
+        self.last_calls = [dict(row) for row in ROWS[question_id]]
+        return super().run(question_id, question, qa_history)
+
+
+class _Opened:
+    """What ``open_runner`` returns to the script: a real ExperimentRunner bound to the script's manifest id."""
+
+    def __init__(self, runner):
+        self.runner = runner
+
+    def open(self, *args, manifest_id=None, **kwargs):
+        self.runner.manifest_id = manifest_id
+        return self.runner
+
+
+# --- plan Task 13 (revision 4): adaptive runners, records, locator accounting, per-call usage ----------------
+import contextlib  # noqa: E402
+
+from config.settings import OrchestratorConfig  # noqa: E402
+from src.agent.adaptive import AdaptiveAgent  # noqa: E402
+from src.agent.policy import FixedPolicy, LlmPolicy, OrchestratorDecision  # noqa: E402
+from src.agent.types import StepEvent  # noqa: E402
+
+ORCHESTRATORS = {"fixed_adaptive_rag": OrchestratorConfig(policy="python_default", max_replans=1, max_reasks=1),
+                 "dynamic_agentic_rag": OrchestratorConfig(policy="llm", max_replans=1, max_reasks=1)}
+ALL_FOUR = ("advanced_rag", "agentic_rag", "fixed_adaptive_rag", "dynamic_agentic_rag")
+_TOKENS = {"QueryPlan": (100, 10), "MetricChoices": (50, 5), "SolutionDraft": (300, 30), "PointerAnswer": (40, 4),
+           "OrchestratorDecision": (70, 7)}
+EMPTY_ORCHESTRATION = {"decisions": [], "plans": [], "used": {"plan_repairs": 0, "replans": 0, "solves": 0,
+                                                               "gathers": 0},
+                       "reasks": 0, "initial_retrieval_calls": None}
+
+
+def _fx():
+    """The Task 11 fixtures, imported lazily: ``tests.test_agent_adaptive`` imports this module."""
+    from tests import test_agent_adaptive
+
+    return test_agent_adaptive
+
+
+class _MeteredLlm:
+    """Scripted replies reporting usage through a TokenUsage as a model callback would: tokens per schema, no
+    usage for the ``silent`` schemas, and an error event for a reply that raises."""
+
+    def __init__(self, usage, *replies, silent=()):
+        self.usage, self.inner, self.silent = usage, ScriptedLlm(*replies), set(silent)
+
+    def __call__(self, prompt, schema):
+        try:
+            reply = self.inner(prompt, schema)
+        except Exception as error:
+            self.usage.on_llm_error(error)
+            raise
+        if schema.__name__ in self.silent:
+            message = AIMessage(content="")
+        else:
+            tokens_in, tokens_out = _TOKENS[schema.__name__]
+            message = AIMessage(content="", usage_metadata={"input_tokens": tokens_in, "output_tokens": tokens_out,
+                                                            "total_tokens": tokens_in + tokens_out})
+        self.usage.on_llm_end(LLMResult(generations=[[ChatGeneration(message=message)]]))
+        return reply
+
+
+class _Keeping:
+    """Wraps an agent for a runner and keeps each AgentRun; delegates the locator counter."""
+
+    def __init__(self, agent):
+        self.agent, self.runs = agent, []
+
+    @property
+    def locator_calls(self):
+        return self.agent.locator_calls
+
+    @property
+    def orchestration(self):  # the wrapped agent's public P7 snapshot (review finding 1)
+        return self.agent.orchestration
+
+    def run(self, question, qa_history=()):
+        result = self.agent.run(question, qa_history)
+        self.runs.append(result)
+        return result
+
+
+def adaptive_runner(system, *replies, store=None, config=None, policy=None, metered=False, silent=(), keep=False,
+                    retrieval_calls=None):
+    """One ExperimentRunner of ``system`` over scripted replies and an in-memory store (no model or network). The
+    adaptive arms get ``AdaptiveAgent`` with Fixed or ``LlmPolicy`` over the runner's counted LLM, and their
+    orchestrator; Advanced and legacy get ``ReasoningAgent`` and none. Returns ``(runner, agent)``."""
+    usage = TokenUsage() if metered else None
+    stages = StageCounter(_MeteredLlm(usage, *replies, silent=silent) if metered else ScriptedLlm(*replies), usage)
+    llm = CountingLlm(stages)
+    config = config if config is not None else experiment_config(system)
+    para = QueryParaphraser(lambda p: llm(p, QueryPlan), registry=REGISTRY, settings=SETTINGS,
+                            provider_errors=(LlmUnavailable,))
+    store = store if store is not None else default_store()
+    factory = lambda locator: LeafExtractor(store, tree, templates, fallback=locator)  # noqa: E731
+    extra = {}
+    if system in ORCHESTRATORS:
+        orchestrator = extra["orchestrator"] = ORCHESTRATORS[system]
+        if policy is None:
+            policy = FixedPolicy() if orchestrator.policy == "python_default" else LlmPolicy(llm, orchestrator.max_reasks)
+        agent = AdaptiveAgent(para, tree, templates, factory, llm, config, orchestrator, semantic=None, policy=policy,
+                              retrieval_calls=retrieval_calls)
+    else:
+        agent = ReasoningAgent(para, tree, templates, factory, llm, config)
+    wrapped = _Keeping(agent) if keep else agent
+    runner = ExperimentRunner(system, wrapped, config=config, model="m", stages=stages, retrieval=RetrievalCounter(),
+                              usage=usage, semantic_fingerprint="f" * 64, **extra)
+    return runner, wrapped
+
+
+_ABSENT = object()
+
+
+class _StubAgent:
+    """Returns ``result`` (or raises it) and exposes ``locator_calls`` and ``orchestration`` unless they are
+    ``_ABSENT``."""
+
+    def __init__(self, result, locator_calls, orchestration=_ABSENT):
+        self.result = result
+        if locator_calls is not _ABSENT:
+            self.locator_calls = locator_calls
+        if orchestration is not _ABSENT:
+            self.orchestration = orchestration
+
+    def run(self, question, qa_history=()):
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+def _stub_run(orchestration=None):
+    return AgentRun("refused", "t", "x", None, (), (), 0, 0.0, (), orchestration)
+
+
+def _stub_runner(system, agent):
+    extra = {"orchestrator": ORCHESTRATORS[system]} if system in ORCHESTRATORS else {}
+    return ExperimentRunner(system, agent, config=experiment_config(system), model="m",
+                            stages=StageCounter(lambda p, s: None), retrieval=RetrievalCounter(), usage=None, **extra)
+
+
+class AdaptiveRunnerTest(unittest.TestCase):
+    def quiet(self):
+        return self.assertLogs("src.agent.experiment", level="ERROR")
+
+    def test_advanced_and_legacy_records_have_no_orchestrator_keys(self):
+        from tests.golden_harness import run_scenario
+
+        for system in SYSTEMS:
+            for name in ("lookup", "data_not_gathered", "exception"):
+                with self.subTest(system=system, name=name):
+                    record = run_scenario(system, name)["record"]
+                    self.assertNotIn("orchestrator", record)
+                    self.assertNotIn("orchestration", record)
+
+    def test_advanced_and_legacy_telemetry_serialization_unchanged(self):  # F2: experiment.py:224-252 kept
+        events = (StepEvent("gather", "g", {}), StepEvent("gather", "g", {}),
+                  StepEvent("solve", "s", {"number": 1, "code": "a", "outcome": "repair", "problems": ("p",)}),
+                  StepEvent("solve", "s", {"number": 1, "code": "b", "outcome": "passed", "problems": ()}))
+        run = AgentRun("answered", "t", None, None, (), events, 2, 0.5, ())
+        record = run_record(run, question_id=1, question="q", system="agentic_rag", config=AGENTIC, model="m",
+                            retrieval_calls=0, llm_calls_by_stage={"SolutionDraft": 2}, tokens=None)
+        self.assertNotIn("orchestration", record)
+        self.assertEqual(record["calculation"], {"code": "b", "attempts": 2})  # one per solve event, as before
+        self.assertEqual(record["verification"]["attempts"], [{"number": 1, "outcome": "repair", "problems": ["p"]},
+                                                              {"number": 1, "outcome": "passed", "problems": []}])
+        self.assertEqual(record["telemetry"]["solver_gather_rounds"], 1)  # gather events − 1, as before
+        self.assertEqual(set(record["telemetry"]), {"seconds", "llm_calls", "llm_calls_by_stage", "retrieval_calls",
+                                                    "solver_gather_rounds", "tokens"})
+
+    def test_adaptive_records_carry_the_block_and_orchestration(self):
+        fx = _fx()
+        for system, replies in (
+                ("fixed_adaptive_rag", (fx.ACB_PLAN, fx.sol(fx.AVG_CODE, fx.AVG_VALUE, fx.AVG_NEED))),
+                ("dynamic_agentic_rag", (fx.ACB_PLAN, fx.sol(fx.AVG_CODE, fx.AVG_VALUE, fx.AVG_NEED),
+                                         OrchestratorDecision(action="gather")))):
+            with self.subTest(system=system):
+                runner, agent = adaptive_runner(system, *replies, keep=True)
+                record = runner.run(1, fx.Q_ACB)
+                self.assertEqual((record["status"], record["system"]), ("answered", system))
+                self.assertEqual(record["orchestrator"], ORCHESTRATORS[system].model_dump())
+                self.assertEqual(json.loads(json.dumps(record))["orchestration"], record["orchestration"])
+                self.assertEqual(record["orchestration"], json.loads(json.dumps(agent.runs[0].orchestration)))
+                self.assertEqual(set(record["orchestration"]),
+                                 {"decisions", "plans", "used", "reasks", "initial_retrieval_calls"})
+                (decision,) = record["orchestration"]["decisions"]
+                self.assertEqual((decision["fork"], decision["action"]), ("F3", "gather"))
+                self.assertEqual((decision["decider"], decision["call"]),
+                                 ("python_default", None) if system == "fixed_adaptive_rag" else ("llm", 0))
+                self.assertEqual(record["telemetry"]["solver_gather_rounds"], 1)
+                self.assertEqual(record["calculation"]["attempts"], 1)
+                self.assertEqual(record["telemetry"]["locator_calls"], 0)
+
+    def test_error_record_of_adaptive_runner_carries_the_block(self):
+        for system in ADAPTIVE:
+            with self.subTest(system=system):
+                runner, agent = adaptive_runner(system, LOOKUP_PLAN, RuntimeError("secret"))
+                with self.quiet() as logs:
+                    record = runner.run(3, Q_LOOKUP)
+                self.assertIn("agent run failed for id 3", logs.output[0])
+                self.assertEqual((record["status"], record["reason"]), ("error", "exception:RuntimeError"))
+                self.assertEqual(record["orchestrator"], ORCHESTRATORS[system].model_dump())
+                # the run raised (no AgentRun): P7 comes from the agent's public question snapshot (review finding 1)
+                self.assertEqual(record["orchestration"], json.loads(json.dumps(agent.orchestration)))
+                self.assertEqual(set(record["orchestration"]), set(EMPTY_ORCHESTRATION))
+                self.assertEqual(record["orchestration"]["decisions"], [])  # the first draft raised before any fork
+                telemetry = record["telemetry"]
+                self.assertEqual((telemetry["llm_calls"], telemetry["llm_calls_by_stage"], telemetry["locator_calls"]),
+                                 (2, {"QueryPlan": 1, "SolutionDraft": 1}, 0))
+                self.assertNotIn("secret", json.dumps(record))
+
+    # --- review finding 1: P7 orchestration on the error path -------------------------------------------
+    def test_error_record_keeps_the_orchestration_snapshot_in_both_arms(self):  # the reviewer's probe scenario
+        fx = _fx()
+        for system in ADAPTIVE:
+            with self.subTest(system=system):
+                decisions = ((OrchestratorDecision(action="gather"), OrchestratorDecision(action="repair"))
+                             if system == "dynamic_agentic_rag" else ())
+                runner, agent = adaptive_runner(system, fx.ACB_PLAN, fx.sol(fx.AVG_CODE, "1", fx.AVG_NEED), *decisions,
+                                                RuntimeError("secret later solver failure"), metered=True)
+                with self.quiet():
+                    record = runner.run("raised", fx.Q_ACB)
+                self.assertEqual((record["status"], record["reason"]), ("error", "exception:RuntimeError"))
+                self.assertNotIn("secret", json.dumps(record))
+                orchestration = record["orchestration"]
+                self.assertEqual(orchestration, json.loads(json.dumps(agent.orchestration)))
+                llm = system == "dynamic_agentic_rag"
+                self.assertEqual([(d["fork"], d["action"], d["decider"], d["call"]) for d in orchestration["decisions"]],
+                                 [("F3", "gather", "llm" if llm else "python_default", 0 if llm else None),
+                                  ("F4", "repair", "llm" if llm else "python_default", 1 if llm else None)])
+                self.assertEqual(orchestration["used"], {"plan_repairs": 0, "replans": 0, "solves": 2, "gathers": 1})
+                self.assertEqual((orchestration["reasks"], orchestration["initial_retrieval_calls"]), (0, None))
+                self.assertEqual([p["status"] for p in orchestration["plans"]], ["active"])
+                telemetry = record["telemetry"]
+                self.assertEqual(telemetry["llm_calls_by_stage"], {"QueryPlan": 1, "SolutionDraft": 2,
+                                                                   **({"OrchestratorDecision": 2} if llm else {})})
+                self.assertEqual(telemetry["locator_calls"], 0)
+                self.assertReconciles(record, runner.last_calls)  # LLM accounting unchanged
+                self.assertEqual(record["orchestrator"], ORCHESTRATORS[system].model_dump())
+
+    def test_error_record_never_carries_a_previous_questions_snapshot(self):
+        fx = _fx()
+        for system in ADAPTIVE:
+            with self.subTest(system=system):
+                initial = iter([0, 0, RuntimeError("boundary probe failed"), 0, 0])  # start, P13 boundary
+
+                def initial_retrieval_calls():  # read before the controller creates the question state
+                    step = next(initial)
+                    if isinstance(step, Exception):
+                        raise step
+                    return step
+
+                gather = (OrchestratorDecision(action="gather"),) if system == "dynamic_agentic_rag" else ()
+                repair = (OrchestratorDecision(action="repair"),) if system == "dynamic_agentic_rag" else ()
+                runner, agent = adaptive_runner(
+                    system, fx.ACB_PLAN, fx.sol(fx.AVG_CODE, "1", fx.AVG_NEED), *gather, *repair, RuntimeError("x"),
+                    fx.ACB_PLAN, fx.sol(fx.AVG_CODE, fx.AVG_VALUE, fx.AVG_NEED), *gather, metered=True, keep=True,
+                    retrieval_calls=initial_retrieval_calls)
+                with self.quiet():
+                    first = runner.run(1, fx.Q_ACB)
+                self.assertEqual(len(first["orchestration"]["decisions"]), 2)
+                with self.quiet():
+                    second = runner.run(2, fx.Q_ACB)  # raised before any question state existed
+                self.assertEqual((second["status"], second["reason"]), ("error", "exception:RuntimeError"))
+                self.assertIsNone(second["orchestration"])  # nothing invented, nothing of question 1
+                self.assertEqual((second["telemetry"]["llm_calls"], second["telemetry"]["locator_calls"]), (0, 0))
+                self.assertEqual(runner.last_calls, [])
+                third = runner.run(3, fx.Q_ACB)
+                self.assertEqual(third["status"], "answered", third["text"])
+                self.assertEqual(third["orchestration"], json.loads(json.dumps(agent.runs[-1].orchestration)))
+                self.assertEqual([(d["fork"], d["action"]) for d in third["orchestration"]["decisions"]],
+                                 [("F3", "gather")])
+                self.assertEqual(third["orchestration"]["used"]["solves"], 1)
+
+    def test_missing_or_invalid_orchestration_snapshot_raises(self):  # read only on the adaptive error path
+        for value in (_ABSENT, "x", [], {"decisions": []}, dict(EMPTY_ORCHESTRATION, extra=1)):
+            with self.subTest(value=value):
+                failure = RuntimeError("agent failed")
+                runner = _stub_runner("fixed_adaptive_rag", _StubAgent(failure, 0, value))
+                with self.quiet(), self.assertRaisesRegex(RuntimeError, "orchestration") as caught:
+                    runner.run(1, "q")
+                self.assertIs(caught.exception.__cause__, failure)  # the original exception is kept
+        for value in (None, EMPTY_ORCHESTRATION):
+            with self.subTest(value=value), self.quiet():
+                record = _stub_runner("fixed_adaptive_rag", _StubAgent(RuntimeError("f"), 0, value)).run(1, "q")
+                self.assertEqual(record["orchestration"], value)
+        for system in SYSTEMS:  # an unorchestrated runner never reads it: Advanced and legacy records unchanged
+            with self.subTest(system=system), self.quiet():
+                record = _stub_runner(system, _StubAgent(RuntimeError("f"), _ABSENT, EMPTY_ORCHESTRATION)).run(1, "q")
+                self.assertNotIn("orchestration", record)
+        # a returned run is unchanged: its own record, never the agent's attribute
+        record = _stub_runner("fixed_adaptive_rag", _StubAgent(_stub_run(EMPTY_ORCHESTRATION), 0, "not read")).run(1, "q")
+        self.assertEqual(record["orchestration"], EMPTY_ORCHESTRATION)
+
+    def test_harness_exception_scenario_keeps_orchestration(self):
+        from tests.golden_harness import run_scenario
+
+        for system in ADAPTIVE:
+            with self.subTest(system=system):
+                record = run_scenario(system, "exception")["record"]
+                self.assertEqual(record["status"], "error")
+                self.assertEqual(set(record["orchestration"]), set(EMPTY_ORCHESTRATION))
+
+    def test_harness_adaptive_record_block_is_the_agents_config(self):  # M2
+        from tests import golden_harness
+        from tests.golden_harness import FIXTURE_ORCHESTRATOR, run_scenario
+
+        for system in ADAPTIVE:
+            with self.subTest(system=system), \
+                    mock.patch.object(golden_harness, "ExperimentRunner", wraps=ExperimentRunner) as made:
+                record = run_scenario(system, "lookup")["record"]
+                self.assertEqual(record["orchestrator"], FIXTURE_ORCHESTRATOR[system].model_dump())
+                self.assertEqual((record["system"], record["status"]), (system, "answered"))
+                self.assertIn("orchestration", record)  # an AdaptiveAgent ran, not the legacy agent
+                agent = made.call_args.args[1]
+                self.assertIsInstance(agent, AdaptiveAgent)
+                self.assertIs(made.call_args.kwargs["orchestrator"], FIXTURE_ORCHESTRATOR[system])
+                self.assertIs(agent._orchestrator, FIXTURE_ORCHESTRATOR[system])  # the same object
+        for system in SYSTEMS:
+            with mock.patch.object(golden_harness, "ExperimentRunner", wraps=ExperimentRunner) as made:
+                self.assertNotIn("orchestrator", run_scenario(system, "lookup")["record"])
+                self.assertNotIn("orchestrator", made.call_args.kwargs)
+
+    def test_runner_orchestrator_discriminates_adaptive_systems(self):  # system identity: block iff adaptive
+        agent = _StubAgent(_stub_run(), 0)
+        stages, retrieval = StageCounter(lambda p, s: None), RetrievalCounter()
+        fixed, dynamic = ORCHESTRATORS["fixed_adaptive_rag"], ORCHESTRATORS["dynamic_agentic_rag"]
+        for system, orchestrator, error in (("advanced_rag", fixed, ValueError), ("agentic_rag", fixed, ValueError),
+                                            ("fixed_adaptive_rag", None, ValueError),
+                                            ("dynamic_agentic_rag", None, ValueError),
+                                            ("fixed_adaptive_rag", dynamic, ValueError),
+                                            ("dynamic_agentic_rag", fixed, ValueError),
+                                            ("fixed_adaptive_rag", fixed.model_dump(), TypeError)):
+            with self.subTest(system=system, orchestrator=orchestrator), self.assertRaises(error):
+                ExperimentRunner(system, agent, config=experiment_config(system), model="m", stages=stages,
+                                 retrieval=retrieval, usage=None, orchestrator=orchestrator)
+
+    def test_agent_must_match_the_runner(self):  # a legacy agent under an adaptive runner, and the reverse
+        with self.assertRaisesRegex(RuntimeError, "orchestration"):
+            _stub_runner("fixed_adaptive_rag", _StubAgent(_stub_run(None), 0)).run(1, "q")
+        with self.assertRaisesRegex(RuntimeError, "orchestration"):
+            _stub_runner("advanced_rag", _StubAgent(_stub_run(EMPTY_ORCHESTRATION), _ABSENT)).run(1, "q")
+
+    def test_adaptive_gather_rounds_come_from_gather_actions(self):  # F2, P8a
+        fx = _fx()
+        policy = fx.ScriptedPolicy(("F4", "replan"))
+        runner, agent = adaptive_runner("fixed_adaptive_rag", fx.ACB_PLAN, fx.sol(fx.AVG_CODE, "1", fx.AVG_NEED),
+                                        fx.ACB_ALT, fx.sol(fx.AVG_CODE, fx.AVG_VALUE, fx.AVG_NEED), policy=policy,
+                                        keep=True)
+        record = runner.run(1, fx.Q_ACB)
+        self.assertEqual(record["status"], "answered", record["text"])
+        (run,) = agent.runs
+        gathers = [e for e in run.events if e.kind == "gather"]
+        self.assertGreaterEqual(len(gathers) - 1, 2)  # what the legacy formula would report
+        self.assertEqual([(d["fork"], d["action"]) for d in record["orchestration"]["decisions"]],
+                         [("F3", "gather"), ("F4", "replan")])
+        self.assertEqual([p["status"] for p in record["orchestration"]["plans"]], ["superseded", "active"])
+        self.assertEqual(record["telemetry"]["solver_gather_rounds"], 1)  # one gather action
+        self.assertEqual(record["orchestration"]["used"]["gathers"], 1)
+
+    def test_adaptive_attempts_count_distinct_draft_numbers(self):  # F2, P8, P8a
+        fx = _fx()
+        runner, agent = adaptive_runner("fixed_adaptive_rag", fx.ACB_PLAN, fx.sol(fx.AVG_CODE, "1", fx.AVG_NEED),
+                                        fx.sol(fx.AVG_CODE, fx.AVG_VALUE, fx.AVG_NEED), keep=True)
+        record = runner.run(1, fx.Q_ACB)
+        self.assertEqual(record["status"], "answered", record["text"])
+        (run,) = agent.runs
+        solves = [e.data for e in run.events if e.kind == "solve"]
+        self.assertEqual([s["number"] for s in solves], [1, 1, 2])  # draft 1 re-ran after gather
+        self.assertNotEqual(list(solves[0]["problems"]), list(solves[1]["problems"]))  # its executions differ
+        self.assertEqual(record["calculation"], {"code": solves[-1]["code"], "attempts": 2})
+        self.assertEqual(record["verification"]["attempts"], [
+            {"number": 1, "outcome": solves[1]["outcome"], "problems": list(solves[1]["problems"])},  # the last run
+            {"number": 2, "outcome": "passed", "problems": []}])
+        self.assertEqual([(d["fork"], d["action"]) for d in record["orchestration"]["decisions"]],
+                         [("F3", "gather"), ("F4", "repair")])
+
+    def test_g1_routing_is_read_from_decisions(self):  # the raw Attempt outcome stays "passed" (Task 11)
+        fx = _fx()
+        runner, _ = adaptive_runner("fixed_adaptive_rag", fx.CHANGE_PLAN,
+                                    fx.sol(fx.CHANGE_CODE, "5", fx.IE23, fx.IE22),
+                                    *[fx.sol(fx.IE_2023_CODE, fx.IE_2023_VALUE, fx.IE23)] * 3)
+        record = runner.run(1, fx.Q_CHANGE)
+        self.assertEqual((record["status"], record["reason"]), ("refused", "evidence_omitted"))
+        self.assertEqual([a["outcome"] for a in record["verification"]["attempts"]],
+                         ["repair", "passed", "passed", "passed"])
+        self.assertEqual([d["fork"] for d in record["orchestration"]["decisions"]], ["F4", "F6", "F6", "F6"])
+        self.assertFalse(record["verification"]["passed"])
+
+    def test_every_llm_call_is_attributed_to_a_stage_including_orchestrator(self):  # §11.7, §5.5 re-ask
+        fx = _fx()
+        runner, _ = adaptive_runner("dynamic_agentic_rag", fx.ACB_PLAN,
+                                    fx.sol(fx.AVG_CODE, fx.AVG_VALUE, fx.AVG_NEED),
+                                    LlmMalformedOutput("ValidationError"), OrchestratorDecision(action="gather"),
+                                    metered=True)
+        record = runner.run(1, fx.Q_ACB)
+        self.assertEqual(record["status"], "answered", record["text"])
+        telemetry = record["telemetry"]
+        self.assertEqual(telemetry["llm_calls_by_stage"], {"OrchestratorDecision": 2, "QueryPlan": 1, "SolutionDraft": 1})
+        self.assertEqual(telemetry["llm_calls"], sum(telemetry["llm_calls_by_stage"].values()))
+        self.assertEqual(telemetry["tokens_by_stage"]["OrchestratorDecision"],
+                         {"calls": 2, "input_tokens": 70, "output_tokens": 7, "complete": False})  # the failed call
+        self.assertEqual(record["orchestration"]["reasks"], 1)
+        (decision,) = record["orchestration"]["decisions"]
+        self.assertEqual((decision["valid"], decision["call"]), (False, 1))
+        self.assertEqual([row["schema"] for row in runner.last_calls],
+                         ["QueryPlan", "SolutionDraft", "OrchestratorDecision", "OrchestratorDecision"])
+
+    def assertReconciles(self, record, rows):
+        """P14 rows of one question against its record (§11.7: sidecar totals equal record totals)."""
+        telemetry = record["telemetry"]
+        self.assertTrue(all(set(row) == {"schema", "input_tokens", "output_tokens", "complete"} for row in rows))
+        self.assertEqual(len(rows), telemetry["llm_calls"])
+        self.assertEqual(dict(Counter(row["schema"] for row in rows)), telemetry["llm_calls_by_stage"])
+        by_stage = telemetry["tokens_by_stage"]
+        if by_stage is None:
+            self.assertTrue(all(row["input_tokens"] is None and row["output_tokens"] is None and not row["complete"]
+                                for row in rows))
+            return
+        sums = {}
+        for row in rows:
+            entry = sums.setdefault(row["schema"], {"calls": 0, "input_tokens": 0, "output_tokens": 0, "complete": True})
+            entry["calls"] += 1
+            entry["input_tokens"] += row["input_tokens"]
+            entry["output_tokens"] += row["output_tokens"]
+            entry["complete"] = entry["complete"] and row["complete"]
+        self.assertEqual(sums, by_stage)
+        tokens = telemetry["tokens"]
+        if tokens is not None:
+            self.assertEqual((tokens["input"], tokens["output"], tokens["complete"]),
+                             (sum(r["input_tokens"] for r in rows), sum(r["output_tokens"] for r in rows),
+                              all(r["complete"] for r in rows)))
+
+    def test_usage_rows_sum_to_record_totals_for_every_arm(self):  # §11.7
+        fx = _fx()
+        acb = (fx.ACB_PLAN, *[fx.sol(fx.AVG_CODE, fx.AVG_VALUE, fx.AVG_NEED)] * 4)
+        cases = {
+            "answered": lambda system: dict(replies=acb if system != "dynamic_agentic_rag" else (
+                acb[0], acb[1], OrchestratorDecision(action="gather"), *acb[2:])),
+            "silent_solver": lambda system: dict(replies=(LOOKUP_PLAN, draft()), silent=("SolutionDraft",)),
+            "provider_failure": lambda system: dict(replies=(LOOKUP_PLAN, LlmUnavailable("TimeoutError"))),
+            "exception": lambda system: dict(replies=(LOOKUP_PLAN, RuntimeError("secret"))),
+            "unmetered": lambda system: dict(replies=(LOOKUP_PLAN, draft()), metered=False)}
+        reconciled = Counter()
+        for system in ALL_FOUR:
+            for name, case in cases.items():
+                with self.subTest(system=system, name=name):
+                    spec = {"metered": True, **case(system)}
+                    runner, _ = adaptive_runner(system, *spec.pop("replies"), **spec)
+                    question = fx.Q_ACB if name == "answered" else Q_LOOKUP
+                    with self.quiet() if name == "exception" else contextlib.nullcontext():
+                        record = runner.run(name, question)
+                    self.assertReconciles(record, runner.last_calls)
+                    reconciled[name] += 1
+                    if name == "provider_failure":
+                        self.assertEqual((record["status"], record["reason"]), ("error", "llm_unavailable"))
+                        self.assertFalse(runner.last_calls[-1]["complete"])
+        self.assertEqual(set(reconciled.values()), {4})
+
+    def test_last_calls_hold_only_this_question(self):
+        runner, _ = adaptive_runner("fixed_adaptive_rag", LOOKUP_PLAN, draft(), BAD_YEAR_PLAN, BAD_YEAR_PLAN,
+                                    metered=True)
+        self.assertEqual(runner.last_calls, [])
+        runner.run(1, Q_LOOKUP)
+        self.assertEqual([row["schema"] for row in runner.last_calls], ["QueryPlan", "SolutionDraft"])
+        second = runner.run(2, Q_LOOKUP)  # F0: the Fixed arm repairs the invalid plan once (Q_p), then refuses
+        self.assertEqual((second["status"], second["reason"]), ("refused", "plan_invalid"))
+        self.assertEqual([row["schema"] for row in runner.last_calls], ["QueryPlan", "QueryPlan"])
+
+    # --- revision 4 (A1): telemetry.locator_calls ------------------------------------------------------
+    def test_locator_calls_count_found_and_providerless_invocations(self):
+        fx = _fx()
+        gp = fx.sol(fx.GP_CODE, fx.GP_VALUE, fx.GP_NEED)
+        runner, _ = adaptive_runner("fixed_adaptive_rag", fx.GP_PLAN, fx.NOT_PRESENT, fx.NOT_PRESENT, gp,
+                                    store=fx.gross_profit_store(), config=fx.CAP2)
+        record = runner.run(1, fx.Q_GP)
+        self.assertEqual(record["status"], "answered", record["text"])
+        self.assertEqual((record["telemetry"]["locator_calls"], record["telemetry"]["llm_calls_by_stage"]["PointerAnswer"]),
+                         (2, 2))
+        runner, _ = adaptive_runner("fixed_adaptive_rag", fx.GP_PLAN, gp, store=fx.gross_profit_store(oversized=True),
+                                    config=fx.CAP2)
+        record = runner.run(1, fx.Q_GP)  # no table fits the locator prompt: invocations without a provider call
+        self.assertEqual(record["status"], "answered", record["text"])
+        self.assertEqual(record["telemetry"]["locator_calls"], 2)
+        self.assertEqual(record["telemetry"]["llm_calls_by_stage"], {"QueryPlan": 1, "SolutionDraft": 1})
+        self.assertNotIn("PointerAnswer", [row["schema"] for row in runner.last_calls])
+
+    def test_locator_calls_survive_failed_and_raised_invocations(self):
+        fx = _fx()
+        gp = fx.sol(fx.GP_CODE, fx.GP_VALUE, fx.GP_NEED)
+        runner, _ = adaptive_runner("fixed_adaptive_rag", fx.GP_PLAN, LlmUnavailable("TimeoutError"), fx.NOT_PRESENT,
+                                    gp, store=fx.gross_profit_store(), config=fx.CAP2)
+        record = runner.run(1, fx.Q_GP)  # the failed provider call is cached as a locator error; the run goes on
+        self.assertEqual(record["status"], "answered", record["text"])
+        self.assertEqual(record["telemetry"]["locator_calls"], 2)
+        runner, _ = adaptive_runner("fixed_adaptive_rag", fx.GP_PLAN, RuntimeError("boom"),
+                                    store=fx.gross_profit_store(), config=fx.CAP2)
+        with self.quiet():
+            record = runner.run(2, fx.Q_GP)  # not an llm error: the locator propagates it, the agent raises
+        self.assertEqual((record["status"], record["reason"]), ("error", "exception:RuntimeError"))
+        self.assertEqual(record["telemetry"]["locator_calls"], 1)  # counted before the provider call raised
+        self.assertEqual(record["telemetry"]["llm_calls_by_stage"], {"PointerAnswer": 1, "QueryPlan": 1})
+
+    def test_locator_calls_are_zero_when_location_is_disabled(self):
+        fx = _fx()
+        config = dataclasses.replace(fx.FIXED, locator_enabled=False)
+        runner, _ = adaptive_runner("fixed_adaptive_rag", fx.GP_PLAN, fx.sol(fx.GP_CODE, fx.GP_VALUE, fx.GP_NEED),
+                                    store=fx.gross_profit_store(), config=config)
+        record = runner.run(1, fx.Q_GP)
+        self.assertEqual((record["status"], record["telemetry"]["locator_calls"]), ("answered", 0))
+        self.assertIs(type(record["telemetry"]["locator_calls"]), int)
+        runner, _ = adaptive_runner("fixed_adaptive_rag", LlmUnavailable("TimeoutError"))  # no Gatherer created
+        self.assertEqual(runner.run(2, Q_LOOKUP)["telemetry"]["locator_calls"], 0)
+
+    def test_locator_calls_reset_per_question(self):
+        fx = _fx()
+        policy = fx.ScriptedPolicy()
+        runner, _ = adaptive_runner("fixed_adaptive_rag", fx.GP_PLAN, fx.NOT_PRESENT, fx.NOT_PRESENT,
+                                    fx.sol(fx.GP_CODE, fx.GP_VALUE, fx.GP_NEED), fx.GP_PLAN, fx.GP_PLAN,
+                                    RuntimeError("boom"), store=fx.gross_profit_store(), config=fx.CAP2,
+                                    policy=policy)
+        self.assertEqual(runner.run(1, fx.Q_GP)["telemetry"]["locator_calls"], 2)
+        policy.script = [("F2", "refuse")]
+        second = runner.run(2, fx.Q_GP)
+        self.assertEqual((second["reason"], second["telemetry"]["locator_calls"]), ("facts_missing", 0))
+        with self.quiet():
+            third = runner.run(3, fx.Q_GP)  # an error record counts its own question only
+        self.assertEqual((third["status"], third["telemetry"]["locator_calls"]), ("error", 1))
+
+    def test_missing_or_invalid_adaptive_counter_raises(self):  # no zero is substituted
+        for value in (_ABSENT, None, True, False, -1, 1.0, "1"):
+            for result in (_stub_run(EMPTY_ORCHESTRATION), RuntimeError("agent failed")):
+                with self.subTest(value=value, result=type(result).__name__):
+                    runner = _stub_runner("fixed_adaptive_rag", _StubAgent(result, value))
+                    with self.assertLogs("src.agent.experiment", level="ERROR") if isinstance(result, Exception) \
+                            else contextlib.nullcontext():
+                        with self.assertRaisesRegex(RuntimeError, "locator_calls") as caught:
+                            runner.run(1, "q")
+                    if isinstance(result, Exception):
+                        self.assertIs(caught.exception.__cause__, result)  # the original exception is kept
+        record = _stub_runner("fixed_adaptive_rag", _StubAgent(_stub_run(EMPTY_ORCHESTRATION), 3)).run(1, "q")
+        self.assertEqual(record["telemetry"]["locator_calls"], 3)
+
+    def test_advanced_and_legacy_records_have_no_locator_calls(self):
+        from tests.golden_harness import run_scenario
+
+        for system in SYSTEMS:
+            for name in ("lookup", "locator_found", "locator_skipped", "locator_fallback_error", "exception"):
+                with self.subTest(system=system, name=name):
+                    self.assertNotIn("locator_calls", run_scenario(system, name)["record"]["telemetry"])
+            runner, _ = adaptive_runner(system, LOOKUP_PLAN, draft())
+            self.assertNotIn("locator_calls", runner.run(1, Q_LOOKUP)["telemetry"])
+            # an unorchestrated runner never reads the agent's counter, even when the agent has one
+            stub = _stub_runner(system, _StubAgent(_stub_run(None), "not read"))
+            self.assertNotIn("locator_calls", stub.run(1, "q")["telemetry"])
+
+    def test_fixed_and_dynamic_locator_calls_are_equal(self):  # §11.4: not a permitted difference
+        from tests.test_agent_isolation import DYNAMIC, FIXED, run_arm
+
+        counts = {}
+        for name in ("locator_found", "locator_rejected", "locator_fallback_error", "locator_skipped", "exception"):
+            with self.subTest(name=name):
+                (fixed, _), (dyn, _) = run_arm(FIXED, name), run_arm(DYNAMIC, name)
+                counts[name] = fixed["record"]["telemetry"]["locator_calls"]
+                self.assertEqual(dyn["record"]["telemetry"]["locator_calls"], counts[name])
+        self.assertEqual(counts, {"locator_found": 1, "locator_rejected": 1, "locator_fallback_error": 1,
+                                  "locator_skipped": 6, "exception": 0})
+
+
+ADAPTIVE = ("fixed_adaptive_rag", "dynamic_agentic_rag")
 
 
 if __name__ == "__main__":
