@@ -7,6 +7,10 @@ pairs when the question layout makes them verifiable, and history provenance (a 
 may not leave null a ticker/year that a retained history question states). It is not proof of
 semantic correctness, so semantic_status stays "not_run". The phrase lists are small on
 purpose; wording outside them is not recognized and is left to the optional reviewer.
+
+One deterministic normalisation runs before the checks: a null ticker is filled from a
+company_name that resolves to exactly one registry ticker (never guessed otherwise). The
+filled ticker is then checked like any other, and a valid plan carries it.
 """
 import re
 import unicodedata
@@ -60,10 +64,11 @@ _UNITS = _compile((("billion_vnd", _words(r"t[ỷỉ] đồng|(?:bao nhiêu|\d+)
 _OPERATIONS = _compile((("compare", _words("so sánh")), ("aggregate", _words("tổng|cộng")),
                         ("calculate", _words("chênh lệch|tăng trưởng|t[ỷỉ] lệ|thay đổi"))))
 # Line items and names containing an operation cue that do not ask for that operation.
+# Other "tổng ..." line items are handled by _line_item_total (single ticker and year).
 _NOT_OPERATIONS = re.compile(_words(
-    "tổng (?:cộng )?(?:tài sản|nguồn vốn)|tổng nợ|tổng doanh thu|tổng lợi nhuận kế toán"
+    "tổng (?:cộng )?(?:tài sản|nguồn vốn)|tổng nợ|tổng lợi nhuận kế toán"
     " trước thuế|tổng công ty|tổng giám đốc|cộng đồng|cộng (?:hòa|hoà)"
-    "|t[ỷỉ] lệ (?:nợ xấu|an toàn vốn)"))
+    "|(?:tổng )?t[ỷỉ] lệ (?:nợ xấu|an toàn vốn|sở hữu|quyền biểu quyết|lợi ích)"))
 # Supported follow-up forms: leading "còn ...", "... thì sao", "công ty/doanh nghiệp/
 # chỉ tiêu đó|này", "năm đó". Other implicit references are not treated as inheritance.
 _FOLLOW_UP = re.compile(r"^\W*còn(?!\w)|"
@@ -177,6 +182,18 @@ def _parse(raw):
         malformed = any(e["type"] == "json_invalid" for e in error.errors())
         return None, [_issue(INVALID, "malformed_json" if malformed else "schema_invalid",
                              _summary(error))]
+
+
+def _fill_tickers(plan: QueryPlan, registry: EntityRegistry) -> QueryPlan:
+    """Set a null ticker from a company_name resolving to exactly one ticker; never guess."""
+    subqueries = []
+    for sq in plan.subqueries:
+        if sq.ticker is None and sq.company_name is not None:
+            tickers = registry.resolve(sq.company_name)
+            if len(tickers) == 1:
+                sq = sq.model_copy(update={"ticker": next(iter(tickers))})
+        subqueries.append(sq)
+    return plan.model_copy(update={"subqueries": subqueries})
 
 
 def _mask_weak_tickers(text: str, registry: EntityRegistry) -> str:
@@ -474,8 +491,12 @@ def _document_type_issues(plan: QueryPlan, question: str):
                      for kind in sorted(cued - requested)]
 
 
-def _operation_issues(plan: QueryPlan, question: str):
+def _operation_issues(plan: QueryPlan, question: str, facts):
     intents = _labels(_NOT_OPERATIONS.sub(" ", _norm(question)), _OPERATIONS)
+    # With at most one ticker and one year, "tổng"/"cộng" is part of a line-item name
+    # ("Tổng giá trị hàng tồn kho"), not a request to add several figures.
+    if len(facts["ticker"]) <= 1 and len(facts["year"]) <= 1:
+        intents.discard("aggregate")
     issues = []
     if intents and plan.operation not in intents:
         issues.append(_issue(INVALID, "operation_mismatch", f"question asks for "
@@ -501,6 +522,7 @@ def validate_plan(raw, question: str, qa_history: list[QATurn] | None = None, *,
     plan, issues = _parse(raw)
     if plan is None:
         return _result(issues)
+    plan = _fill_tickers(plan, registry)
     if issues := _structure_issues(plan, question, settings):
         return _result(issues)
     facts = _facts(question, registry)
@@ -508,6 +530,6 @@ def validate_plan(raw, question: str, qa_history: list[QATurn] | None = None, *,
     if issues:
         return _result(issues)
     issues = (_subquery_issues(plan, question, facts, history, registry)
-              + _coverage_issues(plan, facts, pairs) + _operation_issues(plan, question)
+              + _coverage_issues(plan, facts, pairs) + _operation_issues(plan, question, facts)
               + _mention_issues(plan, question, registry) + _document_type_issues(plan, question))
     return _result(issues, plan)

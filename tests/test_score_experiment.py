@@ -1,0 +1,389 @@
+"""Scoring of run_experiment.py records against ViFinQA gold rows (synthetic gold only)."""
+
+import importlib.util
+import io
+import json
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from decimal import Decimal as D
+from pathlib import Path
+
+from src.agent.experiment import experiment_config, run_record
+from src.agent.types import AgentRun
+from src.calculation import Answer, Dimension, FactSource, Quantity
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("score_experiment", PROJECT_ROOT / "scripts" / "score_experiment.py")
+score = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(score)
+
+ISCLOSE = {"mode": "math_isclose", "relative_tolerance": "1e-9", "absolute_tolerance": "1e-8"}
+
+
+def gold(gid=1, value="208253.201298", unit="million VND", comparison=None, docs=("VJC_2018_separate",),
+         scope="single_document", reasoning=("direct_extraction",), question=None, evidence=None):
+    """``evidence``: one list of ``(page index, modality)`` alternatives per required evidence group."""
+    evidence = evidence if evidence is not None else [[(43, "table")]]
+    items, groups = [], []
+    for g, alternatives in enumerate(evidence):
+        ids = []
+        for a, (page, modality) in enumerate(alternatives):
+            ids.append(f"ev{g}_{a}")
+            items.append({"evidence_id": f"ev{g}_{a}", "document_id": docs[0], "modality": modality,
+                          "page_ids": [f"{docs[0]}:extracted:{page + 1}:{page}"]})
+        groups.append({"id": f"g{g}", "alternative_evidence_ids": ids})
+    return {"id": gid, "question": question or f"Câu {gid}?", "gold_answer_numeric": value, "answer_unit": unit,
+            "comparison": comparison or {"mode": "exact_decimal", "rounding": "none"},
+            "gold_documents": [{"document_id": d} for d in docs], "retrieval_scope": scope,
+            "reasoning_type": list(reasoning), "gold_evidence": items, "required_evidence_groups": groups}
+
+
+def unanswerable(gid=9):
+    return {"id": gid, "question": f"Câu {gid}?", "answerable": False}
+
+
+def money(dong, unit="trieu"):
+    return {"kind": "quantity", "value": {"value": str(dong), "dimension": "money"}, "unit": unit}
+
+
+def ratio(value, unit="percent"):
+    return {"kind": "quantity", "value": {"value": str(value), "dimension": "ratio"}, "unit": unit}
+
+
+def record(gid=1, answer=None, status="answered", reason=None, docs=("VJC_2018_separate",),
+           system="advanced_rag", manifest="m1", question=None, llm_calls=2, sources=None, retrieval=(),
+           seconds=1.5):
+    return {"id": gid, "system": system, "manifest_id": manifest, "question": question or f"Câu {gid}?",
+            "status": status, "reason": reason, "answer": answer,
+            "sources": sources if sources is not None else [{"doc_id": d} for d in docs],
+            "retrieval": [{"ranked": list(r)} for r in retrieval],
+            "telemetry": {"seconds": seconds, "llm_calls": llm_calls, "retrieval_calls": 3,
+                          "tokens": {"total": 100, "complete": True, "estimated_cost_usd": "0.01"}}}
+
+
+class UnitAndComparisonTest(unittest.TestCase):
+    def test_gold_units_normalise_spellings(self):
+        self.assertEqual(score.gold_unit("million_VND"), score.gold_unit("million VND"))
+        self.assertEqual(score.gold_unit("thousand_billion_VND"), score.gold_unit("trillion VND"))
+        self.assertEqual(score.gold_unit("percentage_points"), ("quantity", "ratio", D("0.01")))
+        with self.assertRaises(ValueError):
+            score.gold_unit("USD")
+
+    def test_comparison_modes(self):
+        self.assertTrue(score.matches(D("1.0"), D("1"), {"mode": "exact_decimal", "rounding": "none"}))
+        self.assertFalse(score.matches(D("1.0000001"), D("1"), {"mode": "exact_decimal"}))
+        self.assertTrue(score.matches(D("1.5"), D("1.4"), {"mode": "absolute_tolerance", "tolerance": "0.1"}))
+        self.assertFalse(score.matches(D("1.6"), D("1.4"), {"mode": "absolute_tolerance", "tolerance": "0.1"}))
+        self.assertTrue(score.matches(D("100.00000001"), D("100"), ISCLOSE))
+        self.assertFalse(score.matches(D("100.001"), D("100"), ISCLOSE))
+        for rule in ({"mode": "exact_decimal", "rounding": "half_up"}, {"mode": "fuzzy"}):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                score.matches(D(1), D(1), rule)
+
+    def test_answer_conversion_to_the_gold_unit(self):
+        self.assertEqual(score.answer_in_gold_unit(money(208253201298), "million VND"), D("208253.201298"))
+        self.assertEqual(score.answer_in_gold_unit(ratio("0.2134"), "%"), D("21.34"))
+        self.assertEqual(score.answer_in_gold_unit(ratio("0.032", "percentage_points"), "percentage points"),
+                         D("3.2"))
+        self.assertEqual(score.answer_in_gold_unit(ratio("1.5", "times"), "times"), D("1.5"))
+        self.assertEqual(score.answer_in_gold_unit({"kind": "count", "value": 2, "unit": "count"}, "count"), D(2))
+
+    def test_answers_that_cannot_be_the_gold_unit(self):
+        for answer, unit in ((money(5), "%"), (ratio("0.1"), "billion VND"),
+                             ({"kind": "ticker", "value": "VJC", "unit": "ticker"}, "count"),
+                             ({"kind": "count", "value": True, "unit": "count"}, "count"),
+                             (None, "%")):
+            with self.subTest(answer=answer, unit=unit):
+                self.assertIsNone(score.answer_in_gold_unit(answer, unit))
+
+
+class ScoreRecordTest(unittest.TestCase):
+    def test_verdicts(self):
+        g = gold()
+        cases = ((record(answer=money(208253201298)), "correct"),
+                 (record(answer=money(208253201299)), "wrong_value"),
+                 (record(answer=ratio("0.5")), "unit_mismatch"),
+                 (record(status="refused", reason="facts_missing"), "not_answered"))
+        for rec, verdict in cases:
+            with self.subTest(verdict=verdict):
+                row = score.score_record(g, rec)
+                self.assertEqual((row["verdict"], row["correct"]), (verdict, verdict == "correct"))
+
+    def test_citations_and_telemetry(self):
+        g = gold(docs=("A", "B"))
+        row = score.score_record(g, record(answer=money(208253201298), docs=("A", "C")))
+        self.assertEqual((row["doc_hit"], row["doc_recall"], row["faithful"]), (True, 0.5, None))
+        self.assertEqual((row["llm_calls"], row["retrieval_calls"], row["total_tokens"]), (2, 3, 100))
+        self.assertIsNone(score.score_record(g, record(status="refused", docs=()))["doc_hit"])
+
+    def test_records_written_by_run_record_are_scored(self):
+        source = FactSource("c1", "VJC_2018_separate", 44, "Lãi tiền gửi", "208.253.201.298", "VND", D(1))
+        run = AgentRun("answered", "", None, Answer("quantity", Quantity(D("208253201298"), Dimension.MONEY), "trieu"),
+                       (source,), (), 2, 0.1)
+        rec = run_record(run, question_id=1, question="Câu 1?", system="advanced_rag",
+                         config=experiment_config("advanced_rag"), model="m", retrieval_calls=1,
+                         llm_calls_by_stage={}, tokens=None)
+        row = score.score_record(gold(), rec)
+        self.assertEqual((row["verdict"], row["doc_hit"]), ("correct", True))
+
+    def test_percent_answer_against_isclose_gold(self):
+        g = gold(value="21.34", unit="%", comparison=ISCLOSE)
+        self.assertEqual(score.score_record(g, record(answer=ratio("0.2134")))["verdict"], "correct")
+        self.assertEqual(score.score_record(g, record(answer=ratio("0.2135")))["verdict"], "wrong_value")
+
+
+class SummaryTest(unittest.TestCase):
+    def test_summary_rates(self):
+        golds = [gold(1), gold(2, scope="multi_document", reasoning=("simple_calculation",)),
+                 gold(3, scope="multi_document", reasoning=("simple_calculation",))]
+        records = [record(1, answer=money(208253201298), seconds=1),
+                   record(2, answer=money(209294467304), seconds=2),  # 0.5% above the gold value
+                   record(3, status="refused", reason="gates_failed", seconds=10)]
+        summary = score.summarize([score.score_record(g, r) for g, r in zip(golds, records)])
+        quality, engineering = summary["quality"], summary["engineering"]
+        self.assertEqual((summary["n"], summary["answerable"], summary["unanswerable"]), (3, 3, 0))
+        # A number 0.5% off is a wrong answer; only the relaxed numerical metric accepts it.
+        self.assertEqual((quality["answer_accuracy"], quality["numerical_accuracy_1pct"],
+                          quality["numerical_accuracy_0.1pct"]), (1 / 3, 2 / 3, 1 / 3))
+        self.assertEqual((quality["selective_accuracy"], quality["wrong_answer_rate"],
+                          quality["false_abstention_rate"], quality["abstention_accuracy"]),
+                         (1 / 2, 1 / 3, 1 / 3, None))
+        self.assertEqual(summary["verdicts"]["wrong_value"], 1)
+        self.assertEqual(summary["not_answered_reasons"], {"gates_failed": 1})
+        self.assertEqual(engineering["latency_p50_s"], 2.0)
+        self.assertAlmostEqual(engineering["latency_p95_s"], 9.2)
+        self.assertEqual((engineering["task_completion_rate"], engineering["refusal_rate"],
+                          engineering["execution_failure_rate"]), (2 / 3, 1 / 3, 0.0))
+        self.assertEqual(engineering["total_cost_usd"], "0.03")
+        self.assertIsNone(quality["faithfulness"])  # needs the corpus
+
+    def test_cost_total_needs_every_row(self):
+        rows = [score.score_record(gold(), record(answer=money(1)))]
+        rows[0]["cost_usd"] = None
+        self.assertIsNone(score.summarize(rows)["engineering"]["total_cost_usd"])
+
+    def test_unanswerable_questions(self):
+        rows = [score.score_record(unanswerable(1), record(1, status="refused", reason="facts_missing")),
+                score.score_record(unanswerable(2), record(2, answer=money(1)))]
+        self.assertEqual([r["verdict"] for r in rows], ["abstained", "answered_unanswerable"])
+        quality = score.summarize(rows)["quality"]
+        self.assertEqual((quality["abstention_accuracy"], quality["answer_accuracy"]), (0.5, None))
+
+    def test_percentile(self):
+        self.assertEqual(score.percentile([3, 1, 2, None], 50), 2.0)
+        self.assertAlmostEqual(score.percentile([1, 2], 95), 1.95)
+        self.assertIsNone(score.percentile([None], 50))
+
+    def test_consistency(self):
+        first = [{"id": 1, "verdict": "correct", "answer_in_gold_unit": "1", "correct": True},
+                 {"id": 2, "verdict": "wrong_value", "answer_in_gold_unit": "2", "correct": False}]
+        second = [{"id": 1, "verdict": "correct", "answer_in_gold_unit": "1", "correct": True},
+                  {"id": 2, "verdict": "wrong_value", "answer_in_gold_unit": "3", "correct": False}]
+        self.assertIsNone(score.consistency([first]))
+        self.assertEqual(score.consistency([first, second]), {"runs": 2, "n": 2, "answer_consistency": 0.5,
+                                                              "correctness_consistency": 1.0})
+
+    def test_mcnemar_exact(self):
+        self.assertEqual(score.mcnemar_exact(0, 0), 1.0)
+        self.assertAlmostEqual(score.mcnemar_exact(5, 0), 0.0625)
+        self.assertAlmostEqual(score.mcnemar_exact(3, 1), 0.625)
+        self.assertAlmostEqual(score.mcnemar_exact(1, 3), 0.625)
+
+    def test_paired_counts(self):
+        a = [{"id": 1, "correct": True}, {"id": 2, "correct": True}, {"id": 3, "correct": False}]
+        b = [{"id": 1, "correct": True}, {"id": 2, "correct": False}, {"id": 3, "correct": False},
+             {"id": 4, "correct": True}]
+        self.assertEqual(score.paired(a, b), {"n": 3, "both_correct": 1, "only_a_correct": 1, "only_b_correct": 0,
+                                              "neither_correct": 1, "mcnemar_exact_p": 1.0})
+
+
+class QuestionTypeTest(unittest.TestCase):
+    def test_types_from_gold_fields(self):
+        two_tables = [[(1, "table")], [(2, "table")]]
+        cases = {
+            "lookup": (gold(), ["single_hop"]),
+            "calculation": (gold(reasoning=("simple_calculation",), evidence=two_tables),
+                            ["multi_hop", "numerical_reasoning", "table_reasoning"]),
+            "text evidence": (gold(reasoning=("simple_calculation",), evidence=[[(1, "table")], [(2, "text")]]),
+                              ["multi_hop", "numerical_reasoning"]),
+            "two documents": (gold(docs=("A", "B"), scope="multi_document", reasoning=("aggregation",),
+                                   evidence=two_tables),
+                              ["multi_hop", "numerical_reasoning", "cross_document"]),
+            "two operands, one table": (gold(reasoning=("simple_calculation",)) | {"operands": [{}, {}]},
+                                        ["numerical_reasoning", "table_reasoning"]),
+            "conditional": (gold(reasoning=("multi_hop_conditional",)), ["multi_hop"]),
+            "unanswerable": (unanswerable(), ["unanswerable"]),
+            "other": (gold(reasoning=("ranking",)), ["other"]),
+        }
+        for name, (row, types) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(score.question_types(row), types)
+
+    def test_gold_page_ids_map_to_corpus_pages(self):
+        self.assertEqual(score.corpus_page_id("VJC_2018_x:extracted:44:43"), "VJC_2018_x:page:43")
+        with self.assertRaises(ValueError):
+            score.corpus_page_id("VJC_2018_x:page:43")
+        pages, groups = score.evidence_pages(gold(evidence=[[(1, "table"), (5, "table")], [(2, "table")]]))
+        doc = "VJC_2018_separate"
+        self.assertEqual(groups, [{f"{doc}:page:1", f"{doc}:page:5"}, {f"{doc}:page:2"}])
+        self.assertEqual(pages, {f"{doc}:page:1", f"{doc}:page:5", f"{doc}:page:2"})
+
+    def test_grounded(self):
+        self.assertTrue(score.grounded("208.253.201.298", "<td>208.253.201.298</td>"))
+        self.assertTrue(score.grounded("(1.950)", "<td>1.950</td>"))
+        self.assertFalse(score.grounded("1.951", "<td>1.950</td>"))
+        self.assertFalse(score.grounded("", "<td>1.950</td>"))
+        self.assertFalse(score.grounded("1.950", None))
+
+
+class CorpusMetricsTest(unittest.TestCase):
+    DOC = "VJC_2018_separate"
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        db = tmp / "corpus.sqlite3"
+        conn = sqlite3.connect(db)
+        with conn:
+            conn.execute("CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, page_id TEXT, text TEXT)")
+            conn.executemany("INSERT INTO chunks VALUES (?, ?, ?)", [
+                ("c43", f"{self.DOC}:page:43", "<td>Lãi tiền gửi</td><td>208.253.201.298</td>"),
+                ("c44", f"{self.DOC}:page:44", "<td>Lãi tiền gửi</td><td>69.917.578.051</td>"),
+                ("c50", f"{self.DOC}:page:50", "<td>Khác</td><td>1</td>"),
+            ])
+        conn.close()
+        self.corpus = score.Corpus(db)
+        self.addCleanup(self.corpus.close)
+
+    def source(self, chunk_id, raw):
+        return {"chunk_id": chunk_id, "doc_id": self.DOC, "raw_text": raw}
+
+    def test_faithful_and_cited_on_gold_pages(self):
+        g = gold(evidence=[[(43, "table")], [(44, "table")]])
+        rec = record(answer=money(208253201298), sources=[self.source("c43", "208.253.201.298"),
+                                                          self.source("c50", "1")])
+        row = score.score_record(g, rec, self.corpus)
+        self.assertEqual((row["faithful"], row["citation_correct"], row["citation_page_precision"],
+                          row["ungrounded_citations"]), (True, True, 0.5, 0))
+
+    def test_unsupported_value_is_a_hallucination(self):
+        rec = record(answer=money(208253201298), sources=[self.source("c44", "208.253.201.298")])
+        row = score.score_record(gold(), rec, self.corpus)
+        self.assertEqual((row["faithful"], row["citation_correct"], row["ungrounded_citations"]), (False, False, 1))
+        self.assertEqual(score.summarize([row])["quality"]["hallucination_rate"], 1.0)
+
+    def test_recall_and_precision_at_k(self):
+        g = gold(evidence=[[(43, "table")], [(44, "table")]])
+        rec = record(answer=money(208253201298), retrieval=[["c50", "c43"], ["c44", "c50"]])
+        row = score.score_record(g, rec, self.corpus)
+        self.assertEqual((row["recall@1"], row["precision@1"]), (0.5, 0.5))
+        self.assertEqual((row["recall@3"], row["precision@3"]), (1.0, 0.5))
+        no_retrieval = score.score_record(g, record(answer=money(1)), self.corpus)
+        self.assertEqual((no_retrieval["recall@5"], no_retrieval["precision@5"]), (0.0, None))
+
+
+class LoadAndMainTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.gold = self.write("gold.jsonl", [gold(1), gold(2, value="21.34", unit="%", comparison=ISCLOSE)])
+
+    def write(self, name, rows):
+        path = self.tmp / name
+        path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+        return path
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = score.main([str(a) for a in argv])
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_load_run_rejects_mixed_or_inconsistent_files(self):
+        golds = score.load_gold(self.gold)
+        cases = {"mixed": [record(1), record(2, system="agentic_rag")],
+                 "manifests": [record(1), record(2, manifest="m2")],
+                 "duplicate": [record(1), record(1)],
+                 "question": [record(1, question="Khác?")]}
+        for name, rows in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                score.load_run(self.write(f"{name}.jsonl", rows), golds)
+
+    def test_load_run_keeps_only_gold_ids(self):
+        system, records = score.load_run(self.write("r.jsonl", [record(1), record(9)]), score.load_gold(self.gold))
+        self.assertEqual((system, list(records)), ("advanced_rag", ["1"]))
+
+    def test_load_gold_rejects_unknown_units(self):
+        with self.assertRaises(ValueError):
+            score.load_gold(self.write("bad.jsonl", [gold(unit="USD")]))
+
+    def test_two_runs_scored_and_compared(self):
+        advanced = self.write("adv.jsonl", [record(1, answer=money(208253201298)),
+                                            record(2, status="refused", reason="data_not_gathered")])
+        agentic = self.write("agt.jsonl", [record(1, answer=money(208253201298), system="agentic_rag", manifest="m9"),
+                                           record(2, answer=ratio("0.2134"), system="agentic_rag", manifest="m9",
+                                                  llm_calls=5)])
+        out_dir = self.tmp / "out"
+        out_dir.mkdir()
+        code, out, err = self.main("--gold", self.gold, "--run", advanced, "--run", agentic, "--out-dir", out_dir)
+        self.assertEqual(code, 0, err)
+        self.assertIn("| Answer accuracy | 50.0% | 100.0% |", out)
+        self.assertIn("| LLM calls (mean) | 2.00 | 3.50 |", out)
+        self.assertIn("| single_hop (n=2) | 50.0% | 100.0% |", out)
+        self.assertIn("only agentic_rag 1", out)
+        summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["paired"]["only_b_correct"], 1)
+        self.assertEqual(summary["systems"]["advanced_rag"]["not_answered_reasons"], {"data_not_gathered": 1})
+        self.assertEqual(summary["by_question_type"]["agentic_rag"]["single_hop"]["answer_accuracy"], 1.0)
+        rows = [json.loads(l) for l in (out_dir / "scores.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 4)
+
+    def test_partial_runs_need_the_flag(self):
+        run = self.write("adv.jsonl", [record(1, answer=money(208253201298))])
+        code, _, err = self.main("--gold", self.gold, "--run", run)
+        self.assertEqual(code, 2)
+        self.assertIn("misses 1 of 2 gold ids", err)
+        code, out, _ = self.main("--gold", self.gold, "--run", run, "--allow-partial")
+        self.assertEqual(code, 0)
+        self.assertIn("| Questions | 1 |", out)
+
+    def test_same_file_twice_is_refused(self):
+        run = self.write("adv.jsonl", [record(1), record(2)])
+        code, _, err = self.main("--gold", self.gold, "--run", run, "--run", run)
+        self.assertEqual(code, 2)
+        self.assertIn("the same run file is given twice", err)
+
+    def test_repeated_runs_give_consistency(self):
+        first = self.write("a1.jsonl", [record(1, answer=money(208253201298)), record(2, answer=ratio("0.2134"))])
+        second = self.write("a2.jsonl", [record(1, answer=money(208253201298), manifest="m2"),
+                                         record(2, answer=ratio("0.3"), manifest="m2")])
+        out_dir = self.tmp / "out"
+        out_dir.mkdir()
+        code, out, err = self.main("--gold", self.gold, "--run", first, "--run", second, "--out-dir", out_dir)
+        self.assertEqual(code, 0, err)
+        self.assertIn("| Metric | advanced_rag | advanced_rag#2 |", out)
+        self.assertNotIn("Paired comparison", out)
+        summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["consistency"]["advanced_rag"]["answer_consistency"], 0.5)
+
+    def test_three_systems_are_refused(self):
+        runs = [self.write(f"{s}.jsonl", [record(1, system=s), record(2, system=s)]) for s in ("a", "b", "c")]
+        code, _, err = self.main("--gold", self.gold, *[x for r in runs for x in ("--run", r)])
+        self.assertEqual(code, 2)
+        self.assertIn("more than two systems", err)
+
+    def test_missing_database_is_refused(self):
+        run = self.write("adv.jsonl", [record(1), record(2)])
+        code, _, err = self.main("--gold", self.gold, "--run", run, "--db", self.tmp / "none.sqlite3")
+        self.assertEqual(code, 2)
+        self.assertIn("database not found", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

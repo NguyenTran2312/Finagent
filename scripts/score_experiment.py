@@ -1,0 +1,635 @@
+"""Score run_experiment.py outputs against a ViFinQA gold file and compare two systems.
+
+Manual script; it reads files only (no model, index or network). Run from the repository root:
+
+    python -X utf8 scripts/score_experiment.py --gold GOLD_JSONL --run RUN_JSONL [--run RUN_JSONL ...]
+        [--db CORPUS_SQLITE] [--out-dir DIR] [--allow-partial]
+
+Scoring happens after inference: the gold file is never an input of the systems.
+
+Answers. The system's exact answer is converted to the gold ``answer_unit`` and compared with
+``gold_answer_numeric`` by the gold ``comparison`` rule (``math_isclose``, ``absolute_tolerance``,
+``exact_decimal``; ``rounding`` must be ``none``). A wrong number is a wrong answer whatever the
+wording. Gold rows with ``"answerable": false`` are unanswerable: abstaining is correct there.
+
+Sources (need ``--db``, read-only). A cited fact is *grounded* when its raw cell text occurs in
+the text of the chunk it cites. Retrieval is scored at page level: gold page ids
+``<doc>:extracted:<printed page>:<page index>`` map to corpus pages ``<doc>:page:<page index>``;
+a retrieved chunk is relevant when its page is a gold evidence page. Recall@K is the share of
+the gold ``required_evidence_groups`` with a page among the top K of some retrieval call
+(0 when the system made no retrieval call); Precision@K is the share of relevant chunks among
+all top-K chunks of the question's calls.
+
+Question types (multi-label, from gold fields only): ``single_hop`` (direct extraction of one
+evidence group), ``multi_hop`` (several evidence groups or multi-hop conditional reasoning),
+``numerical_reasoning`` (simple calculation or aggregation), ``table_reasoning`` (several
+operands or evidence groups, all table evidence, one document), ``cross_document`` (several documents),
+``unanswerable``.
+
+Runs: each file holds one system's records of one manifest, without duplicate ids, whose
+questions equal the gold questions; it must cover every gold id unless ``--allow-partial``.
+Several runs of the same system give the consistency metrics; the first run of each of two
+systems gives the paired comparison (exact McNemar test). Outputs (with --out-dir):
+``scores.jsonl`` (one row per question and run) and ``summary.json``; Markdown is printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sqlite3
+import statistics
+import sys
+from collections import Counter
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+# gold answer_unit -> (kind, dimension, scale): value in the gold unit = base value / scale.
+# Ratios: the system stores 21.34 % (and 21.34 percentage points) as the ratio 0.2134.
+_MONEY = {"thousand VND": 10**3, "million VND": 10**6, "billion VND": 10**9,
+          "hundred billion VND": 10**11, "trillion VND": 10**12, "thousand billion VND": 10**12}
+GOLD_UNITS: dict[str, tuple[str, str | None, Decimal]] = {
+    **{unit: ("quantity", "money", Decimal(scale)) for unit, scale in _MONEY.items()},
+    "%": ("quantity", "ratio", Decimal("0.01")),
+    "percent": ("quantity", "ratio", Decimal("0.01")),
+    "percentage points": ("quantity", "ratio", Decimal("0.01")),
+    "times": ("quantity", "ratio", Decimal(1)),
+    "shares": ("quantity", "shares", Decimal(1)),
+    "count": ("count", None, Decimal(1)),
+}
+VERDICTS = ("correct", "wrong_value", "unit_mismatch", "not_answered", "abstained", "answered_unanswerable")
+QUESTION_TYPES = ("single_hop", "multi_hop", "numerical_reasoning", "table_reasoning", "cross_document",
+                  "unanswerable")
+K_VALUES = (1, 3, 5, 10)
+
+
+# --- gold -----------------------------------------------------------------------------------
+def gold_unit(text: str) -> tuple[str, str | None, Decimal]:
+    key = text.strip().replace("_", " ")
+    if key not in GOLD_UNITS:
+        raise ValueError(f"unknown gold answer_unit {text!r}")
+    return GOLD_UNITS[key]
+
+
+def answerable(gold: dict) -> bool:
+    return gold.get("answerable", True) is not False
+
+
+def question_types(gold: dict) -> list[str]:
+    if not answerable(gold):
+        return ["unanswerable"]
+    reasoning = set(gold.get("reasoning_type") or ())
+    groups = len(gold.get("required_evidence_groups") or ())
+    documents = {d["document_id"] for d in gold.get("gold_documents") or ()}
+    evidence = gold.get("gold_evidence") or ()
+    types = []
+    if reasoning == {"direct_extraction"} and groups <= 1:
+        types.append("single_hop")
+    if groups > 1 or "multi_hop_conditional" in reasoning:
+        types.append("multi_hop")
+    if reasoning & {"simple_calculation", "aggregation"}:
+        types.append("numerical_reasoning")
+    operands = len(gold.get("operands") or ())
+    if (max(groups, operands) > 1 and len(documents) == 1 and evidence
+            and all(e.get("modality") == "table" for e in evidence)):
+        types.append("table_reasoning")
+    if len(documents) > 1 or gold.get("retrieval_scope") == "multi_document":
+        types.append("cross_document")
+    return types or ["other"]
+
+
+def corpus_page_id(gold_page_id: str) -> str:
+    """``<doc>:extracted:<printed page>:<page index>`` -> ``<doc>:page:<page index>``."""
+    document, kind, _printed, index = gold_page_id.rsplit(":", 3)
+    if kind != "extracted" or not index.isdigit():
+        raise ValueError(f"unexpected gold page id {gold_page_id!r}")
+    return f"{document}:page:{index}"
+
+
+def evidence_pages(gold: dict) -> tuple[set[str], list[set[str]]]:
+    """All gold evidence pages, and the pages of each required evidence group."""
+    by_id = {e["evidence_id"]: {corpus_page_id(p) for p in e.get("page_ids") or ()}
+             for e in gold.get("gold_evidence") or ()}
+    groups = [set().union(*(by_id.get(eid, set()) for eid in g.get("alternative_evidence_ids") or ()))
+              for g in gold.get("required_evidence_groups") or ()]
+    return set().union(*by_id.values()) if by_id else set(), groups
+
+
+# --- comparison -----------------------------------------------------------------------------
+def _decimal(text: object, what: str) -> Decimal:
+    try:
+        value = Decimal(str(text))
+    except InvalidOperation:
+        raise ValueError(f"{what} is not a number: {text!r}") from None
+    if not value.is_finite():
+        raise ValueError(f"{what} is not finite: {text!r}")
+    return value
+
+
+def matches(got: Decimal, gold: Decimal, rule: dict) -> bool:
+    """The gold ``comparison`` rule, in exact decimal arithmetic."""
+    if rule.get("rounding", "none") != "none":
+        raise ValueError(f"unsupported rounding {rule.get('rounding')!r}")
+    mode = rule.get("mode")
+    if mode == "exact_decimal":
+        return got == gold
+    if mode == "absolute_tolerance":
+        return abs(got - gold) <= _decimal(rule["tolerance"], "tolerance")
+    if mode == "math_isclose":
+        rel = _decimal(rule["relative_tolerance"], "relative_tolerance")
+        absolute = _decimal(rule["absolute_tolerance"], "absolute_tolerance")
+        return abs(got - gold) <= max(rel * max(abs(got), abs(gold)), absolute)
+    raise ValueError(f"unsupported comparison mode {mode!r}")
+
+
+def answer_in_gold_unit(answer: dict | None, unit: str) -> Decimal | None:
+    """The record's answer expressed in the gold unit; None when its kind/dimension cannot be."""
+    if answer is None:
+        return None
+    kind, dimension, scale = gold_unit(unit)
+    if kind == "count":
+        if answer.get("kind") != "count" or isinstance(answer.get("value"), bool):
+            return None
+        return _decimal(answer["value"], "answer value")
+    if answer.get("kind") != "quantity":
+        return None
+    value = answer.get("value") or {}
+    if value.get("dimension") != dimension:
+        return None
+    return _decimal(value.get("value"), "answer value") / scale
+
+
+# --- corpus (read-only) ---------------------------------------------------------------------
+class Corpus:
+    """chunk id -> (page id, text) from the corpus SQLite, opened read-only."""
+
+    def __init__(self, db: Path):
+        self._conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        self._cache: dict[str, tuple[str | None, str | None]] = {}
+
+    def chunk(self, chunk_id: str) -> tuple[str | None, str | None]:
+        if chunk_id not in self._cache:
+            row = self._conn.execute("SELECT page_id, text FROM chunks WHERE chunk_id = ?", (chunk_id,)).fetchone()
+            self._cache[chunk_id] = (row[0], row[1]) if row else (None, None)
+        return self._cache[chunk_id]
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def grounded(raw_text: str | None, chunk_text: str | None) -> bool:
+    """The cited cell's raw text occurs in the cited chunk (parentheses of negatives optional)."""
+    raw = (raw_text or "").strip()
+    if not raw or not chunk_text:
+        return False
+    return raw in chunk_text or (raw.startswith("(") and raw.endswith(")") and raw[1:-1].strip() in chunk_text)
+
+
+# --- per question ---------------------------------------------------------------------------
+def _citations(gold: dict, record: dict, corpus: Corpus | None, gold_pages: set[str]) -> dict:
+    sources = record.get("sources") or []
+    gold_docs = {d["document_id"] for d in gold.get("gold_documents") or ()}
+    cited_docs = {s.get("doc_id") for s in sources}
+    out = {"cited_documents": sorted(map(str, cited_docs)), "gold_documents": sorted(gold_docs),
+           "doc_hit": bool(cited_docs & gold_docs) if sources else None,
+           "doc_recall": (len(cited_docs & gold_docs) / len(gold_docs)) if sources and gold_docs else None,
+           "faithful": None, "citation_correct": None, "citation_page_precision": None,
+           "ungrounded_citations": None}
+    if corpus is None or record.get("status") != "answered":
+        return out
+    grounded_flags, on_gold_page = [], []
+    for source in sources:
+        page_id, text = corpus.chunk(str(source.get("chunk_id")))
+        grounded_flags.append(grounded(source.get("raw_text"), text))
+        on_gold_page.append(page_id in gold_pages)
+    faithful = bool(sources) and all(grounded_flags)
+    out.update(faithful=faithful,
+               citation_correct=faithful and all(s.get("doc_id") in gold_docs for s in sources),
+               citation_page_precision=(sum(on_gold_page) / len(sources)) if sources else None,
+               ungrounded_citations=len(grounded_flags) - sum(grounded_flags))
+    return out
+
+
+def _retrieval(record: dict, corpus: Corpus | None, gold_pages: set[str],
+               groups: list[set[str]]) -> dict:
+    out = {f"recall@{k}": None for k in K_VALUES} | {f"precision@{k}": None for k in K_VALUES}
+    if corpus is None or not groups:
+        return out
+    calls = [c["ranked"] for c in record.get("retrieval") or () if c.get("ranked") is not None]
+    for k in K_VALUES:
+        pages = [corpus.chunk(chunk_id)[0] for ranked in calls for chunk_id in ranked[:k]]
+        out[f"recall@{k}"] = sum(bool(group & set(pages)) for group in groups) / len(groups)
+        out[f"precision@{k}"] = (sum(p in gold_pages for p in pages) / len(pages)) if pages else None
+    return out
+
+
+def score_record(gold: dict, record: dict, corpus: Corpus | None = None) -> dict:
+    is_answerable = answerable(gold)
+    is_answered = record.get("status") == "answered"
+    got = gold_value = None
+    if not is_answerable:
+        verdict = "answered_unanswerable" if is_answered else "abstained"
+    else:
+        gold_value = _decimal(gold["gold_answer_numeric"], f"gold {gold['id']} answer")
+        if not is_answered:
+            verdict = "not_answered"
+        else:
+            got = answer_in_gold_unit(record.get("answer"), gold["answer_unit"])
+            if got is None:
+                verdict = "unit_mismatch"
+            else:
+                verdict = "correct" if matches(got, gold_value, gold["comparison"]) else "wrong_value"
+    relative_error = None
+    if got is not None:
+        relative_error = (abs(got - gold_value) / abs(gold_value) if gold_value != 0
+                          else (Decimal(0) if got == 0 else None))
+    gold_pages, groups = evidence_pages(gold) if is_answerable else (set(), [])
+    telemetry = record.get("telemetry") or {}
+    tokens = telemetry.get("tokens") or {}
+    return {
+        "id": gold["id"],
+        "system": record.get("system"),
+        "status": record.get("status"),
+        "reason": record.get("reason"),
+        "answerable": is_answerable,
+        "answered": is_answered,
+        "verdict": verdict,
+        "correct": verdict in ("correct", "abstained"),
+        "answer_in_gold_unit": None if got is None else str(got),
+        "gold_answer": None if gold_value is None else str(gold_value),
+        "gold_unit": gold.get("answer_unit"),
+        "relative_error": None if relative_error is None else str(relative_error),
+        "relevant": (got is not None) if is_answerable and is_answered else None,
+        "question_types": question_types(gold),
+        "review_status": (gold.get("verification") or {}).get("review_status"),
+        **_citations(gold, record, corpus, gold_pages),
+        **_retrieval(record, corpus, gold_pages, groups),
+        "seconds": telemetry.get("seconds"),
+        "llm_calls": telemetry.get("llm_calls"),
+        "retrieval_calls": telemetry.get("retrieval_calls"),
+        "total_tokens": tokens.get("total") if tokens.get("complete") else None,
+        "cost_usd": tokens.get("estimated_cost_usd"),
+    }
+
+
+# --- inputs ---------------------------------------------------------------------------------
+def _jsonl(path: Path) -> list[dict]:
+    rows = []
+    with open(path, encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                raise ValueError(f"{path}:{number}: not JSON") from None
+            if not isinstance(row, dict) or "id" not in row:
+                raise ValueError(f"{path}:{number}: row has no id")
+            rows.append(row)
+    return rows
+
+
+def load_gold(path: Path) -> dict[str, dict]:
+    gold: dict[str, dict] = {}
+    for row in _jsonl(path):
+        key = str(row["id"])
+        if key in gold:
+            raise ValueError(f"{path}: duplicate gold id {row['id']!r}")
+        required = ("question",) if not answerable(row) else ("question", "gold_answer_numeric",
+                                                              "answer_unit", "comparison")
+        for field in required:
+            if field not in row:
+                raise ValueError(f"{path}: gold id {row['id']!r} has no {field!r}")
+        if answerable(row):
+            gold_unit(row["answer_unit"])  # fail on an unknown unit before scoring
+            evidence_pages(row)  # and on an unexpected page id
+        gold[key] = row
+    return gold
+
+
+def load_run(path: Path, gold: dict[str, dict]) -> tuple[str, dict[str, dict]]:
+    """``(system, {id: record})`` for the gold ids the run contains."""
+    records = _jsonl(path)
+    if not records:
+        raise ValueError(f"{path}: no records")
+    systems = {r.get("system") for r in records}
+    manifests = {r.get("manifest_id") for r in records}
+    if len(systems) != 1 or len(manifests) != 1:
+        raise ValueError(f"{path}: records of several runs (systems {sorted(map(str, systems))}, "
+                         f"{len(manifests)} manifest ids)")
+    by_id: dict[str, dict] = {}
+    for record in records:
+        key = str(record["id"])
+        if key in by_id:
+            raise ValueError(f"{path}: duplicate id {record['id']!r}")
+        by_id[key] = record
+        if key in gold and record.get("question") != gold[key]["question"]:
+            raise ValueError(f"{path}: id {record['id']!r} was asked a different question than the gold")
+    return systems.pop(), {key: by_id[key] for key in gold if key in by_id}
+
+
+# --- aggregates -----------------------------------------------------------------------------
+def _mean(values) -> float | None:
+    values = [float(v) for v in values if v is not None]
+    return sum(values) / len(values) if values else None
+
+
+def _rate(part: int, whole: int) -> float | None:
+    return part / whole if whole else None
+
+
+def percentile(values, q: float) -> float | None:
+    """Linear-interpolation percentile (q in [0, 100]) of the non-None values."""
+    values = sorted(float(v) for v in values if v is not None)
+    if not values:
+        return None
+    position = (len(values) - 1) * q / 100
+    low, high = math.floor(position), math.ceil(position)
+    return values[low] + (values[high] - values[low]) * (position - low)
+
+
+def summarize(rows: list[dict]) -> dict:
+    n = len(rows)
+    answerable_rows = [r for r in rows if r["answerable"]]
+    unanswerable_rows = [r for r in rows if not r["answerable"]]
+    answered = [r for r in rows if r["answered"]]
+    answered_answerable = [r for r in answerable_rows if r["answered"]]
+    verdicts = Counter(r["verdict"] for r in rows)
+    correct = verdicts["correct"]
+    errors = [Decimal(r["relative_error"]) for r in answered_answerable if r["relative_error"] is not None]
+    faithful = [r["faithful"] for r in answered if r["faithful"] is not None]
+    hallucination = None
+    if answered and len(faithful) == len(answered):
+        unsupported = sum(r["faithful"] is False or not r["answerable"] for r in answered)
+        hallucination = unsupported / len(answered)
+    costs = [r["cost_usd"] for r in rows]
+    quality = {
+        "answer_accuracy": _rate(correct, len(answerable_rows)),
+        "numerical_accuracy_1pct": _rate(sum(e <= Decimal("0.01") for e in errors), len(answerable_rows)),
+        "numerical_accuracy_0.1pct": _rate(sum(e <= Decimal("0.001") for e in errors), len(answerable_rows)),
+        "median_relative_error": float(statistics.median(errors)) if errors else None,
+        "faithfulness": _mean(faithful),
+        "citation_accuracy": _mean(r["citation_correct"] for r in answered if r["citation_correct"] is not None),
+        "citation_page_precision": _mean(r["citation_page_precision"] for r in answered),
+        "citation_doc_hit": _mean(r["doc_hit"] for r in answered if r["doc_hit"] is not None),
+        "citation_doc_recall": _mean(r["doc_recall"] for r in answered if r["doc_recall"] is not None),
+        **{f"recall@{k}": _mean(r[f"recall@{k}"] for r in answerable_rows) for k in K_VALUES},
+        **{f"precision@{k}": _mean(r[f"precision@{k}"] for r in answerable_rows) for k in K_VALUES},
+        "answer_relevance": _rate(sum(bool(r["relevant"]) for r in answered_answerable), len(answered_answerable)),
+        "hallucination_rate": hallucination,
+        "abstention_accuracy": _rate(verdicts["abstained"], len(unanswerable_rows)),
+        "false_abstention_rate": _rate(verdicts["not_answered"], len(answerable_rows)),
+        "selective_accuracy": _rate(correct, len(answered_answerable)),
+        "wrong_answer_rate": _rate(verdicts["wrong_value"] + verdicts["unit_mismatch"], len(answerable_rows)),
+    }
+    engineering = {
+        "latency_p50_s": percentile((r["seconds"] for r in rows), 50),
+        "latency_p95_s": percentile((r["seconds"] for r in rows), 95),
+        "tokens_mean": _mean(r["total_tokens"] for r in rows),
+        "tokens_p50": percentile((r["total_tokens"] for r in rows), 50),
+        "tokens_p95": percentile((r["total_tokens"] for r in rows), 95),
+        "token_rows": sum(r["total_tokens"] is not None for r in rows),
+        "cost_per_query_usd": _mean(Decimal(c) for c in costs if c is not None),
+        "cost_rows": sum(c is not None for c in costs),
+        "total_cost_usd": (str(sum(Decimal(c) for c in costs)) if costs and all(c is not None for c in costs)
+                           else None),
+        "llm_calls_mean": _mean(r["llm_calls"] for r in rows),
+        "llm_calls_p95": percentile((r["llm_calls"] for r in rows), 95),
+        "retrieval_calls_mean": _mean(r["retrieval_calls"] for r in rows),
+        "retrieval_calls_p95": percentile((r["retrieval_calls"] for r in rows), 95),
+        "task_completion_rate": _rate(len(answered), n),
+        "refusal_rate": _rate(sum(r["status"] in ("refused", "clarify") for r in rows), n),
+        "execution_failure_rate": _rate(sum(r["status"] == "error" for r in rows), n),
+    }
+    return {"n": n, "answerable": len(answerable_rows), "unanswerable": len(unanswerable_rows),
+            "verdicts": {v: verdicts[v] for v in VERDICTS},
+            "not_answered_reasons": dict(Counter(r["reason"] for r in rows if not r["answered"])),
+            "quality": quality, "engineering": engineering}
+
+
+def by_question_type(rows: list[dict]) -> dict[str, dict]:
+    out = {}
+    for name in (*QUESTION_TYPES, "other"):
+        subset = [r for r in rows if name in r["question_types"]]
+        if not subset and name == "other":
+            continue
+        summary = summarize(subset) if subset else None
+        out[name] = {"n": len(subset)} | ({} if summary is None else {
+            "answer_accuracy": summary["quality"]["answer_accuracy"],
+            "abstention_accuracy": summary["quality"]["abstention_accuracy"],
+            "task_completion_rate": summary["engineering"]["task_completion_rate"],
+            "faithfulness": summary["quality"]["faithfulness"],
+            "hallucination_rate": summary["quality"]["hallucination_rate"],
+            "recall@5": summary["quality"]["recall@5"],
+            "llm_calls_mean": summary["engineering"]["llm_calls_mean"],
+            "latency_p50_s": summary["engineering"]["latency_p50_s"],
+        })
+    return out
+
+
+def by_review_status(rows: list[dict]) -> dict[str, dict]:
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        groups.setdefault(r["review_status"] or "unknown", []).append(r)
+    return {k: {"n": len(g), "answer_accuracy": summarize(g)["quality"]["answer_accuracy"]}
+            for k, g in sorted(groups.items())}
+
+
+def consistency(runs: list[list[dict]]) -> dict | None:
+    """Agreement across repeated runs of one system, over the questions every run scored."""
+    if len(runs) < 2:
+        return None
+    maps = [{r["id"]: r for r in rows} for rows in runs]
+    common = sorted(set.intersection(*(set(m) for m in maps)), key=str)
+    same_answer = sum(len({(m[i]["verdict"], m[i]["answer_in_gold_unit"]) for m in maps}) == 1 for i in common)
+    same_correctness = sum(len({m[i]["correct"] for m in maps}) == 1 for i in common)
+    return {"runs": len(runs), "n": len(common), "answer_consistency": _rate(same_answer, len(common)),
+            "correctness_consistency": _rate(same_correctness, len(common))}
+
+
+def mcnemar_exact(only_a: int, only_b: int) -> float:
+    """Two-sided exact McNemar p-value (binomial test on the discordant pairs)."""
+    n = only_a + only_b
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(only_a, only_b) + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def paired(rows_a: list[dict], rows_b: list[dict]) -> dict:
+    a = {r["id"]: r["correct"] for r in rows_a}
+    b = {r["id"]: r["correct"] for r in rows_b}
+    common = sorted(set(a) & set(b), key=str)
+    both = sum(a[i] and b[i] for i in common)
+    only_a = sum(a[i] and not b[i] for i in common)
+    only_b = sum(b[i] and not a[i] for i in common)
+    return {"n": len(common), "both_correct": both, "only_a_correct": only_a, "only_b_correct": only_b,
+            "neither_correct": len(common) - both - only_a - only_b,
+            "mcnemar_exact_p": mcnemar_exact(only_a, only_b)}
+
+
+def paired_by_type(rows_a: list[dict], rows_b: list[dict]) -> dict[str, dict]:
+    return {name: paired([r for r in rows_a if name in r["question_types"]],
+                         [r for r in rows_b if name in r["question_types"]])
+            for name in QUESTION_TYPES}
+
+
+# --- report ---------------------------------------------------------------------------------
+def _pct(value) -> str:
+    return "–" if value is None else f"{100 * value:.1f}%"
+
+
+def _num(value, digits: int = 2) -> str:
+    return "–" if value is None else f"{value:.{digits}f}"
+
+
+def _table(names: list[str], rows: list[tuple[str, list[str]]]) -> list[str]:
+    lines = ["| Metric | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+    lines += [f"| {label} | " + " | ".join(cells) + " |" for label, cells in rows]
+    return lines
+
+
+def markdown(summaries: dict[str, dict], types: dict[str, dict], comparison: dict | None,
+             comparison_types: dict | None, consistencies: dict[str, dict | None]) -> str:
+    names = list(summaries)
+    q = {n: summaries[n]["quality"] for n in names}
+    e = {n: summaries[n]["engineering"] for n in names}
+
+    def cells(source, key, render=_pct):
+        return [render(source[n][key]) for n in names]
+
+    quality_rows = [("Questions", [str(summaries[n]["n"]) for n in names]),
+                    ("Answer accuracy", cells(q, "answer_accuracy")),
+                    ("Numerical accuracy (≤1% error)", cells(q, "numerical_accuracy_1pct")),
+                    ("Numerical accuracy (≤0.1% error)", cells(q, "numerical_accuracy_0.1pct")),
+                    ("Median relative error", cells(q, "median_relative_error", lambda v: _num(v, 4))),
+                    ("Faithfulness", cells(q, "faithfulness")),
+                    ("Citation accuracy", cells(q, "citation_accuracy")),
+                    ("Citation page precision", cells(q, "citation_page_precision")),
+                    ("Cites a gold document", cells(q, "citation_doc_hit")),
+                    ("Gold documents cited (recall)", cells(q, "citation_doc_recall"))]
+    quality_rows += [(f"Recall@{k}", cells(q, f"recall@{k}")) for k in K_VALUES]
+    quality_rows += [(f"Precision@{k}", cells(q, f"precision@{k}")) for k in K_VALUES]
+    quality_rows += [("Answer relevance (proxy)", cells(q, "answer_relevance")),
+                     ("Hallucination rate", cells(q, "hallucination_rate")),
+                     ("Abstention accuracy", cells(q, "abstention_accuracy")),
+                     ("False abstention rate", cells(q, "false_abstention_rate")),
+                     ("Selective accuracy", cells(q, "selective_accuracy")),
+                     ("Wrong-answer rate", cells(q, "wrong_answer_rate"))]
+    engineering_rows = [("Latency P50 (s)", cells(e, "latency_p50_s", lambda v: _num(v, 1))),
+                        ("Latency P95 (s)", cells(e, "latency_p95_s", lambda v: _num(v, 1))),
+                        ("Tokens / query (mean)", cells(e, "tokens_mean", lambda v: _num(v, 0))),
+                        ("Tokens / query (P95)", cells(e, "tokens_p95", lambda v: _num(v, 0))),
+                        ("Cost / query (USD)", cells(e, "cost_per_query_usd", lambda v: _num(v, 4))),
+                        ("LLM calls (mean)", cells(e, "llm_calls_mean", _num)),
+                        ("LLM calls (P95)", cells(e, "llm_calls_p95", _num)),
+                        ("Retrieval calls (mean)", cells(e, "retrieval_calls_mean", _num)),
+                        ("Retrieval calls (P95)", cells(e, "retrieval_calls_p95", _num)),
+                        ("Task completion rate", cells(e, "task_completion_rate")),
+                        ("Refusal rate", cells(e, "refusal_rate")),
+                        ("Execution failure rate", cells(e, "execution_failure_rate")),
+                        ("Consistency (same answer)",
+                         [_pct((consistencies.get(n.split("#")[0]) or {}).get("answer_consistency"))
+                          for n in names])]
+    lines = ["## Answer quality", *_table(names, quality_rows), "", "## Engineering", *_table(names, engineering_rows),
+             "", "## By question type (answer accuracy, n)"]
+    type_rows = []
+    for name in (*QUESTION_TYPES, "other"):
+        if not any(name in types[n] for n in names):
+            continue
+        n_questions = max(types[n].get(name, {}).get("n", 0) for n in names)
+        metric = "abstention_accuracy" if name == "unanswerable" else "answer_accuracy"
+        type_rows.append((f"{name} (n={n_questions})", [_pct(types[n].get(name, {}).get(metric)) for n in names]))
+    lines += _table(names, type_rows)
+    if comparison is not None:
+        a, b = names[0], next(n for n in names if n.split("#")[0] != names[0].split("#")[0])
+        lines += ["", f"## Paired comparison: {a} vs {b}",
+                  f"Overall over {comparison['n']} questions: both correct {comparison['both_correct']}, "
+                  f"only {a} {comparison['only_a_correct']}, only {b} {comparison['only_b_correct']}, "
+                  f"neither {comparison['neither_correct']}; exact McNemar p = {comparison['mcnemar_exact_p']:.4g}."]
+        for name, p in (comparison_types or {}).items():
+            if p["n"]:
+                lines.append(f"- {name} (n={p['n']}): only {a} {p['only_a_correct']}, only {b} "
+                             f"{p['only_b_correct']}, p = {p['mcnemar_exact_p']:.4g}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--gold", type=Path, required=True)
+    parser.add_argument("--run", type=Path, action="append", required=True,
+                        help="run JSONL; repeat for a second system or repeated runs")
+    parser.add_argument("--db", type=Path, default=None,
+                        help="corpus SQLite (read-only) for faithfulness, citation and retrieval metrics")
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--allow-partial", action="store_true",
+                        help="score runs that miss some gold ids (over the ids they contain)")
+    args = parser.parse_args(argv)
+    for path in (args.gold, *args.run):
+        if not path.is_file():
+            parser.error(f"file not found: {path}")
+    if args.db is not None and not args.db.is_file():
+        parser.error(f"database not found: {args.db}")
+    if args.out_dir is not None and not args.out_dir.is_dir():
+        parser.error(f"output directory does not exist: {args.out_dir}")
+    if len({p.resolve() for p in args.run}) != len(args.run):
+        parser.error("the same run file is given twice")
+
+    try:
+        gold = load_gold(args.gold)
+        runs = [load_run(path, gold) for path in args.run]
+    except ValueError as error:
+        parser.error(str(error))
+    systems = list(dict.fromkeys(system for system, _ in runs))
+    if len(systems) > 2:
+        parser.error(f"runs of more than two systems: {systems}")
+    for (_, records), path in zip(runs, args.run):
+        missing = len(gold) - len(records)
+        if missing and not args.allow_partial:
+            parser.error(f"{path} misses {missing} of {len(gold)} gold ids; pass --allow-partial to score it")
+
+    corpus = Corpus(args.db) if args.db is not None else None
+    try:
+        labels, rows = [], {}
+        seen: Counter[str] = Counter()
+        for system, records in runs:
+            seen[system] += 1
+            label = system if seen[system] == 1 else f"{system}#{seen[system]}"
+            labels.append(label)
+            rows[label] = [score_record(gold[key], record, corpus) for key, record in records.items()]
+    finally:
+        if corpus is not None:
+            corpus.close()
+    summaries = {label: summarize(rows[label]) for label in labels}
+    types = {label: by_question_type(rows[label]) for label in labels}
+    consistencies = {system: consistency([rows[l] for l in labels if l.split("#")[0] == system])
+                     for system in systems}
+    comparison = comparison_types = None
+    if len(systems) == 2:
+        comparison = paired(rows[systems[0]], rows[systems[1]])
+        comparison_types = paired_by_type(rows[systems[0]], rows[systems[1]])
+    report_labels = list(labels)
+    print(markdown(summaries, types, comparison, comparison_types, consistencies))
+    if corpus is None:
+        print("\n(No --db: faithfulness, citation, hallucination and retrieval metrics were not computed.)")
+    if args.out_dir is not None:
+        with open(args.out_dir / "scores.jsonl", "w", encoding="utf-8") as handle:
+            for label in report_labels:
+                for row in rows[label]:
+                    handle.write(json.dumps({"run": label, **row}, ensure_ascii=False) + "\n")
+        summary = {"gold": {"path": str(args.gold.resolve()), "questions": len(gold)},
+                   "runs": {label: str(path.resolve()) for label, path in zip(labels, args.run)},
+                   "db": None if args.db is None else str(args.db.resolve()),
+                   "systems": summaries, "by_question_type": types,
+                   "by_gold_review_status": {label: by_review_status(rows[label]) for label in labels},
+                   "consistency": consistencies, "paired": comparison, "paired_by_question_type": comparison_types}
+        (args.out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+                                                   encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
