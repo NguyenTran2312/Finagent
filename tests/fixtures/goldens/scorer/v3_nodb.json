@@ -1,0 +1,414 @@
+{
+  "scores": [
+    {
+      "answer_in_gold_unit": "208253.201298",
+      "answerable": true,
+      "answered": true,
+      "citation_correct": null,
+      "citation_page_precision": null,
+      "cited_documents": [
+        "VJC_2018_separate"
+      ],
+      "correct": true,
+      "cost_usd": "0.01",
+      "doc_hit": true,
+      "doc_recall": 1.0,
+      "faithful": null,
+      "gold_answer": "208253.201298",
+      "gold_documents": [
+        "VJC_2018_separate"
+      ],
+      "gold_unit": "million VND",
+      "id": 1,
+      "llm_calls": 2,
+      "precision@1": null,
+      "precision@10": null,
+      "precision@3": null,
+      "precision@5": null,
+      "question_types": [
+        "single_hop"
+      ],
+      "reason": null,
+      "recall@1": null,
+      "recall@10": null,
+      "recall@3": null,
+      "recall@5": null,
+      "relative_error": "0",
+      "relevant": true,
+      "retrieval_calls": 3,
+      "review_status": null,
+      "run": "advanced_rag",
+      "seconds": 1.5,
+      "status": "answered",
+      "system": "advanced_rag",
+      "tokens_by_stage": {
+        "QueryPlan": {
+          "calls": 1,
+          "complete": true,
+          "input_tokens": 100,
+          "output_tokens": 10
+        }
+      },
+      "total_tokens": 100,
+      "ungrounded_citations": null,
+      "verdict": "correct"
+    },
+    {
+      "answer_in_gold_unit": "21.34",
+      "answerable": true,
+      "answered": true,
+      "citation_correct": null,
+      "citation_page_precision": null,
+      "cited_documents": [
+        "VJC_2018_separate"
+      ],
+      "correct": true,
+      "cost_usd": "0.01",
+      "doc_hit": true,
+      "doc_recall": 1.0,
+      "faithful": null,
+      "gold_answer": "21.34",
+      "gold_documents": [
+        "VJC_2018_separate"
+      ],
+      "gold_unit": "%",
+      "id": 2,
+      "llm_calls": 2,
+      "precision@1": null,
+      "precision@10": null,
+      "precision@3": null,
+      "precision@5": null,
+      "question_types": [
+        "multi_hop",
+        "numerical_reasoning",
+        "table_reasoning"
+      ],
+      "reason": null,
+      "recall@1": null,
+      "recall@10": null,
+      "recall@3": null,
+      "recall@5": null,
+      "relative_error": "0",
+      "relevant": true,
+      "retrieval_calls": 3,
+      "review_status": null,
+      "run": "advanced_rag",
+      "seconds": 2.5,
+      "status": "answered",
+      "system": "advanced_rag",
+      "tokens_by_stage": null,
+      "total_tokens": 100,
+      "ungrounded_citations": null,
+      "verdict": "correct"
+    },
+    {
+      "answer_in_gold_unit": "208253.201299",
+      "answerable": true,
+      "answered": true,
+      "citation_correct": null,
+      "citation_page_precision": null,
+      "cited_documents": [
+        "VJC_2018_separate"
+      ],
+      "correct": false,
+      "cost_usd": "0.01",
+      "doc_hit": false,
+      "doc_recall": null,
+      "faithful": null,
+      "gold_answer": "208253.201298",
+      "gold_documents": [],
+      "gold_unit": "million VND",
+      "id": 3,
+      "llm_calls": 2,
+      "precision@1": null,
+      "precision@10": null,
+      "precision@3": null,
+      "precision@5": null,
+      "question_types": [
+        "single_hop"
+      ],
+      "reason": null,
+      "recall@1": null,
+      "recall@10": null,
+      "recall@3": null,
+      "recall@5": null,
+      "relative_error": "4.801846952494380185573592719E-12",
+      "relevant": true,
+      "retrieval_calls": 3,
+      "review_status": null,
+      "run": "advanced_rag",
+      "seconds": 1.5,
+      "status": "answered",
+      "system": "advanced_rag",
+      "tokens_by_stage": null,
+      "total_tokens": 100,
+      "ungrounded_citations": null,
+      "verdict": "wrong_value"
+    },
+    {
+      "answer_in_gold_unit": null,
+      "answerable": true,
+      "answered": false,
+      "citation_correct": null,
+      "citation_page_precision": null,
+      "cited_documents": [],
+      "correct": false,
+      "cost_usd": "0.01",
+      "doc_hit": null,
+      "doc_recall": null,
+      "faithful": null,
+      "gold_answer": "208253.201298",
+      "gold_documents": [
+        "VJC_2018_separate"
+      ],
+      "gold_unit": "million VND",
+      "id": 4,
+      "llm_calls": 2,
+      "precision@1": null,
+      "precision@10": null,
+      "precision@3": null,
+      "precision@5": null,
+      "question_types": [
+        "single_hop"
+      ],
+      "reason": "facts_missing",
+      "recall@1": null,
+      "recall@10": null,
+      "recall@3": null,
+      "recall@5": null,
+      "relative_error": null,
+      "relevant": null,
+      "retrieval_calls": 3,
+      "review_status": null,
+      "run": "advanced_rag",
+      "seconds": 4.0,
+      "status": "refused",
+      "system": "advanced_rag",
+      "tokens_by_stage": null,
+      "total_tokens": 100,
+      "ungrounded_citations": null,
+      "verdict": "not_answered"
+    },
+    {
+      "answer_in_gold_unit": null,
+      "answerable": false,
+      "answered": true,
+      "citation_correct": null,
+      "citation_page_precision": null,
+      "cited_documents": [
+        "VJC_2018_separate"
+      ],
+      "correct": false,
+      "cost_usd": "0.01",
+      "doc_hit": false,
+      "doc_recall": null,
+      "faithful": null,
+      "gold_answer": null,
+      "gold_documents": [],
+      "gold_unit": null,
+      "id": 5,
+      "llm_calls": 2,
+      "precision@1": null,
+      "precision@10": null,
+      "precision@3": null,
+      "precision@5": null,
+      "question_types": [
+        "unanswerable"
+      ],
+      "reason": null,
+      "recall@1": null,
+      "recall@10": null,
+      "recall@3": null,
+      "recall@5": null,
+      "relative_error": null,
+      "relevant": null,
+      "retrieval_calls": 3,
+      "review_status": null,
+      "run": "advanced_rag",
+      "seconds": 1.5,
+      "status": "answered",
+      "system": "advanced_rag",
+      "tokens_by_stage": null,
+      "total_tokens": 100,
+      "ungrounded_citations": null,
+      "verdict": "answered_unanswerable"
+    }
+  ],
+  "summary": {
+    "by_gold_review_status": {
+      "advanced_rag": {
+        "unknown": {
+          "answer_accuracy": 0.5,
+          "n": 5
+        }
+      }
+    },
+    "by_question_type": {
+      "advanced_rag": {
+        "cross_document": {
+          "n": 0
+        },
+        "multi_hop": {
+          "abstention_accuracy": null,
+          "answer_accuracy": 1.0,
+          "faithfulness": null,
+          "hallucination_rate": null,
+          "latency_p50_s": 2.5,
+          "llm_calls_mean": 2.0,
+          "n": 1,
+          "recall@5": null,
+          "task_completion_rate": 1.0
+        },
+        "numerical_reasoning": {
+          "abstention_accuracy": null,
+          "answer_accuracy": 1.0,
+          "faithfulness": null,
+          "hallucination_rate": null,
+          "latency_p50_s": 2.5,
+          "llm_calls_mean": 2.0,
+          "n": 1,
+          "recall@5": null,
+          "task_completion_rate": 1.0
+        },
+        "single_hop": {
+          "abstention_accuracy": null,
+          "answer_accuracy": 0.3333333333333333,
+          "faithfulness": null,
+          "hallucination_rate": null,
+          "latency_p50_s": 1.5,
+          "llm_calls_mean": 2.0,
+          "n": 3,
+          "recall@5": null,
+          "task_completion_rate": 0.6666666666666666
+        },
+        "table_reasoning": {
+          "abstention_accuracy": null,
+          "answer_accuracy": 1.0,
+          "faithfulness": null,
+          "hallucination_rate": null,
+          "latency_p50_s": 2.5,
+          "llm_calls_mean": 2.0,
+          "n": 1,
+          "recall@5": null,
+          "task_completion_rate": 1.0
+        },
+        "unanswerable": {
+          "abstention_accuracy": 0.0,
+          "answer_accuracy": null,
+          "faithfulness": null,
+          "hallucination_rate": null,
+          "latency_p50_s": 1.5,
+          "llm_calls_mean": 2.0,
+          "n": 1,
+          "recall@5": null,
+          "task_completion_rate": 1.0
+        }
+      }
+    },
+    "consistency": {
+      "advanced_rag": null
+    },
+    "consistency_label": {
+      "advanced_rag": "official"
+    },
+    "db": null,
+    "gold": {
+      "path": "<inputs>/gold.jsonl",
+      "questions": 5
+    },
+    "identity": {
+      "advanced_rag": {
+        "commit": "cccccccccccccccccccccccccccccccccccccccc",
+        "fingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "manifest_version": 3,
+        "official": true,
+        "paraphrase": {
+          "default_report_scope": "consolidated",
+          "max_history_turns": 5,
+          "max_input_chars": 8000,
+          "max_subqueries": 8,
+          "notes_fallback": true
+        }
+      }
+    },
+    "paired": null,
+    "paired_by_question_type": null,
+    "paired_label": "official",
+    "runs": {
+      "advanced_rag": "<inputs>/v3.jsonl"
+    },
+    "semantic_note": null,
+    "systems": {
+      "advanced_rag": {
+        "answerable": 4,
+        "engineering": {
+          "cost_per_query_usd": 0.01,
+          "cost_rows": 5,
+          "execution_failure_rate": 0.0,
+          "latency_p50_s": 1.5,
+          "latency_p95_s": 3.6999999999999997,
+          "llm_calls_mean": 2.0,
+          "llm_calls_p95": 2.0,
+          "refusal_rate": 0.2,
+          "retrieval_calls_mean": 3.0,
+          "retrieval_calls_p95": 3.0,
+          "task_completion_rate": 0.8,
+          "token_rows": 5,
+          "tokens_mean": 100.0,
+          "tokens_p50": 100.0,
+          "tokens_p95": 100.0,
+          "total_cost_usd": "0.05"
+        },
+        "n": 5,
+        "not_answered_reasons": {
+          "facts_missing": 1
+        },
+        "planner_input_tokens_mean": 100.0,
+        "planner_input_tokens_p50": 100.0,
+        "planner_input_tokens_p95": 100.0,
+        "quality": {
+          "abstention_accuracy": 0.0,
+          "answer_accuracy": 0.5,
+          "answer_relevance": 1.0,
+          "citation_accuracy": null,
+          "citation_doc_hit": 0.5,
+          "citation_doc_recall": 1.0,
+          "citation_page_precision": null,
+          "faithfulness": null,
+          "false_abstention_rate": 0.25,
+          "hallucination_rate": null,
+          "median_relative_error": 0.0,
+          "numerical_accuracy_0.1pct": 0.75,
+          "numerical_accuracy_1pct": 0.75,
+          "precision@1": null,
+          "precision@10": null,
+          "precision@3": null,
+          "precision@5": null,
+          "recall@1": null,
+          "recall@10": null,
+          "recall@3": null,
+          "recall@5": null,
+          "selective_accuracy": 0.6666666666666666,
+          "wrong_answer_rate": 0.25
+        },
+        "stages": {
+          "QueryPlan": {
+            "calls": 1,
+            "input_tokens": 100,
+            "input_tokens_per_question": 100.0,
+            "output_tokens": 10
+          }
+        },
+        "unanswerable": 1,
+        "verdicts": {
+          "abstained": 0,
+          "answered_unanswerable": 1,
+          "correct": 2,
+          "not_answered": 1,
+          "unit_mismatch": 0,
+          "wrong_value": 1
+        }
+      }
+    }
+  }
+}

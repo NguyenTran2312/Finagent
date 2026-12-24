@@ -2,8 +2,8 @@
 
 FinAgent là dự án hỏi đáp số liệu trên báo cáo tài chính năm của doanh nghiệp Việt Nam. Hệ thống nghiên cứu tách câu hỏi thành các nhu cầu dữ liệu theo mã chứng khoán, kỳ và phạm vi báo cáo, rồi tìm bảng, trích xuất số liệu có nguồn và kiểm tra phép tính trước khi trả lời.
 
-- **Nhánh `main`** cung cấp tiền xử lý dữ liệu OCR, xây chỉ mục và truy xuất nhóm bằng chứng từ câu hỏi tiếng Việt. Truy xuất lai kết hợp BM25 với embedding BGE-M3 và hợp nhất kết quả bằng Reciprocal Rank Fusion (RRF). [Thiết kế lập kế hoạch truy vấn](docs/query-paraphrasing.md)
-- **Nhánh phát triển `feat/dynamic-agentic-rag`** bổ sung Semantic Layer, trích xuất ô có nguồn, tính toán có kiểm tra và ba cấu hình hỏi đáp đầu cuối. Advanced RAG dùng luồng cơ sở. Fixed Adaptive RAG chọn bước tiếp theo theo luật. Dynamic Agentic RAG dùng mô hình để chọn trong số các hành động được phép.
+- **Nền tảng truy xuất** cung cấp tiền xử lý dữ liệu OCR, xây chỉ mục và truy xuất nhóm bằng chứng từ câu hỏi tiếng Việt. Truy xuất lai kết hợp BM25 với embedding BGE-M3 và hợp nhất kết quả bằng Reciprocal Rank Fusion (RRF). [Thiết kế lập kế hoạch truy vấn](docs/query-paraphrasing.md)
+- **Luồng hỏi đáp đầu cuối** sử dụng Semantic Layer, trích xuất ô có nguồn, tính toán có kiểm tra và ba cấu hình hỏi đáp đầu cuối. Advanced RAG dùng luồng cơ sở. Fixed Adaptive RAG chọn bước tiếp theo theo luật. Dynamic Agentic RAG dùng mô hình để chọn trong số các hành động được phép.
 - **Dữ liệu nguồn** là ViFinQA, gồm 1.012 câu hỏi tiếng Việt và 1.973 báo cáo OCR của 100 doanh nghiệp niêm yết trong giai đoạn 2015–2025. [Mô tả dữ liệu](data/README.md)
 
 ## Thử truy xuất trên `main`

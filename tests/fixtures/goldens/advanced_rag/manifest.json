@@ -1,0 +1,69 @@
+{
+  "bm25": {
+    "manifest_sha256": "31258c771479fa8b178583da54dafb945358a91f52635b0ee3e025025c47275c",
+    "name": "bm25-table",
+    "pickle": {
+      "mtime_ns": 1700000000000000000,
+      "path": "<inputs>/bm25/bm25-table.pkl",
+      "size": 11
+    }
+  },
+  "chroma": {
+    "name": "chroma",
+    "path": "<inputs>/chroma"
+  },
+  "config": {
+    "default_scope": "consolidated",
+    "locator_enabled": true,
+    "max_gather_rounds": 0,
+    "max_locator_calls": 6,
+    "max_plan_repairs": 0,
+    "max_repairs": 0,
+    "retriever_mode": "hybrid_rerank"
+  },
+  "corpus": {
+    "mtime_ns": 1700000000000000000,
+    "path": "<inputs>/corpus.sqlite3",
+    "size": 11
+  },
+  "dataset": {
+    "path": "<inputs>/questions.jsonl",
+    "sha256": "ebe6b6ad7fd80de16125778ab1f1d7d2dbf56c20210210494cfe3b3cee588883"
+  },
+  "llm": {
+    "max_retries": 1,
+    "model": "golden-model",
+    "provider": "openai",
+    "seed": 7,
+    "temperature": 0.0,
+    "timeout": 60
+  },
+  "manifest_version": 3,
+  "models": {
+    "embedding": "BAAI/bge-m3",
+    "reranker": "BAAI/bge-reranker-base"
+  },
+  "paraphrase": {
+    "default_report_scope": "consolidated",
+    "max_history_turns": 5,
+    "max_input_chars": 8000,
+    "max_subqueries": 8,
+    "notes_fallback": true
+  },
+  "pricing": {
+    "input_per_mtok": "0.15",
+    "output_per_mtok": "0.6"
+  },
+  "retrieval": {
+    "depth": 20,
+    "fp16": true,
+    "k": 10,
+    "rrf_constant": 60
+  },
+  "semantic": {
+    "fingerprint": "7847236fe18c57c32889edd278e43772c429dc3f1c48e0774e900d4d08df0b86",
+    "version": 1,
+    "vocabulary_chars": 9516
+  },
+  "system": "advanced_rag"
+}
