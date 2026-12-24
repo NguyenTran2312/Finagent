@@ -1,0 +1,63 @@
+{
+ "asset_turnover": [
+  "net_revenue / ((total_assets + total_assets[t-1]) / 2)"
+ ],
+ "borrowings_to_equity": [
+  "(short_term_borrowings + long_term_borrowings) / owners_equity"
+ ],
+ "cfo_margin": [
+  "cfo / net_revenue"
+ ],
+ "cfo_to_current_liabilities": [
+  "cfo / current_liabilities"
+ ],
+ "cfo_to_profit_after_tax": [
+  "cfo / profit_after_tax"
+ ],
+ "current_ratio": [
+  "current_assets / current_liabilities"
+ ],
+ "days_inventory": [
+  "((inventories + inventories[t-1]) / 2) / abs(cost_of_goods_sold) * 365"
+ ],
+ "ebit": [
+  "profit_before_tax + abs(interest_expense)"
+ ],
+ "gross_margin": [
+  "gross_profit / net_revenue"
+ ],
+ "gross_profit": [
+  "gross_profit_reported",
+  "net_revenue - abs(cost_of_goods_sold)"
+ ],
+ "interest_coverage": [
+  "ebit / abs(interest_expense)"
+ ],
+ "liabilities_to_equity": [
+  "liabilities / owners_equity"
+ ],
+ "loan_provision_ratio": [
+  "abs(customer_loan_provision) / customer_loans_gross"
+ ],
+ "loan_to_deposit": [
+  "customer_loans_gross / customer_deposits"
+ ],
+ "long_term_assets_share": [
+  "long_term_assets / total_assets"
+ ],
+ "net_margin": [
+  "profit_after_tax / net_revenue"
+ ],
+ "quick_ratio": [
+  "(current_assets - inventories) / current_liabilities"
+ ],
+ "roa": [
+  "profit_after_tax / ((total_assets + total_assets[t-1]) / 2)"
+ ],
+ "roe": [
+  "profit_after_tax / ((owners_equity + owners_equity[t-1]) / 2)"
+ ],
+ "selling_and_admin_expenses": [
+  "abs(selling_expenses) + abs(admin_expenses)"
+ ]
+}
